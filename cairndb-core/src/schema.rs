@@ -4,7 +4,8 @@
 //! - Validating table names against SQL injection patterns
 //! - Creating `_T_current` and `_T_history` physical tables with versioning triggers
 //! - Maintaining an in-memory cache of known table names for performance
-//! - Creating system tables (`_transactions`, `_schema_registry`, `_erasure_log`) on DB init
+//! - Creating system tables (`_transactions`, `_schema_registry`, `_erasure_log`,
+//!   `_cairn_tx_context`) on DB init
 
 use std::collections::HashSet;
 
@@ -71,7 +72,7 @@ pub(crate) fn ensure_table(
     Ok(())
 }
 
-/// Creates the three system tables required by every cairndb database.
+/// Creates the four system tables required by every cairndb database.
 ///
 /// All DDL uses `IF NOT EXISTS`, so this function is safe to call multiple times.
 ///
@@ -79,6 +80,8 @@ pub(crate) fn ensure_table(
 /// - `_transactions` — transaction audit log (AUTOINCREMENT primary key)
 /// - `_schema_registry` — schema inference metadata (reserved for future use in v0.1)
 /// - `_erasure_log` — GDPR erasure audit trail
+/// - `_cairn_tx_context` — the in-flight transaction's ID and timestamp, read by
+///   the versioning triggers (see [`SYSTEM_TABLES_SQL`])
 pub(crate) fn init_system_tables(conn: &Connection) -> Result<()> {
     conn.execute_batch(SYSTEM_TABLES_SQL)?;
     Ok(())
@@ -483,11 +486,16 @@ mod tests {
     // ------------------------------------------------------------------
 
     #[test]
-    fn init_system_tables_creates_all_three_tables() {
+    fn init_system_tables_creates_all_four_tables() {
         let conn = open_conn();
         init_system_tables(&conn).unwrap();
 
-        for table in &["_transactions", "_schema_registry", "_erasure_log"] {
+        for table in &[
+            "_transactions",
+            "_schema_registry",
+            "_erasure_log",
+            "_cairn_tx_context",
+        ] {
             let count: i64 = conn
                 .query_row(
                     &format!(
