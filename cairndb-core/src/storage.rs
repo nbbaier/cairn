@@ -37,6 +37,38 @@ fn table_exists(conn: &Connection, table_name: &str) -> Result<bool> {
     Ok(count > 0)
 }
 
+/// Deepest nesting of objects and arrays a document may have, counting the
+/// document itself as level 1.
+///
+/// This is the deepest JSON `serde_json` will parse (its recursion limit is
+/// 128 and the value at the bottom takes one level). Stored documents are read
+/// back through `serde_json`, so anything deeper could be written but never
+/// read again, and one such document would fail every query on its table.
+const MAX_NESTING_DEPTH: usize = 127;
+
+/// Rejects a document (or merge patch) nested deeper than [`MAX_NESTING_DEPTH`].
+///
+/// Merging a patch never nests deeper than the deeper of its two inputs, so
+/// checking the document on insert and the patch on update keeps every stored
+/// document readable.
+fn check_nesting_depth(map: &Map<String, Value>) -> Result<()> {
+    /// `true` if `value` nests deeper than `budget` container levels.
+    fn too_deep(value: &Value, budget: usize) -> bool {
+        match value {
+            Value::Object(map) => budget == 0 || map.values().any(|v| too_deep(v, budget - 1)),
+            Value::Array(items) => budget == 0 || items.iter().any(|v| too_deep(v, budget - 1)),
+            _ => false,
+        }
+    }
+
+    if map.values().any(|v| too_deep(v, MAX_NESTING_DEPTH - 1)) {
+        return Err(Error::Json(serde::de::Error::custom(format!(
+            "document is nested more than {MAX_NESTING_DEPTH} levels deep"
+        ))));
+    }
+    Ok(())
+}
+
 /// Executes a DML statement through the connection's prepared-statement cache.
 ///
 /// Every statement in this module has a fixed text per table, so preparing it
@@ -170,7 +202,8 @@ fn read_all_current(conn: &Connection, table_name: &str) -> Result<Vec<Document>
 
 /// Inserts a new document into `table`, auto-creating the table if needed.
 ///
-/// `data` must be a JSON object; returns `Error::Json` for non-object inputs.
+/// `data` must be a JSON object nested at most [`MAX_NESTING_DEPTH`] levels
+/// deep; returns `Error::Json` otherwise.
 /// Returns the inserted [`Document`] including its generated UUIDv7 `_id`.
 pub(crate) fn insert(
     conn: &Connection,
@@ -180,6 +213,7 @@ pub(crate) fn insert(
 ) -> Result<Document> {
     // Validate: data must be a JSON object
     let map: Map<String, Value> = serde_json::from_value(data)?;
+    check_nesting_depth(&map)?;
     let data_json = serde_json::to_string(&map)?;
 
     // Auto-create table (validates name, idempotent)
@@ -219,6 +253,7 @@ pub(crate) fn update(conn: &Connection, table: &str, id: &str, patch: Value) -> 
     // Non-object patches (arrays, scalars, null) can produce non-object _data after
     // json_patch, which would surface as Error::CorruptedData in materialization helpers.
     let patch_map: Map<String, Value> = serde_json::from_value(patch)?;
+    check_nesting_depth(&patch_map)?;
 
     if !table_exists(conn, table)? {
         return Err(Error::TableNotFound(table.to_string()));
@@ -1640,6 +1675,69 @@ mod tests {
             .collect();
         assert!(values.contains(&"v0"), "should include original v0");
         assert!(values.contains(&"v1"), "should include updated v1");
+    }
+
+    // ------------------------------------------------------------------
+    // Nesting depth — every stored document must be readable again
+    // ------------------------------------------------------------------
+
+    /// `{"a": [[...[1]...]]}` with `levels` levels of nesting in total.
+    fn nested_doc(levels: usize) -> Value {
+        let mut value = json!(1);
+        for _ in 1..levels {
+            value = json!([value]);
+        }
+        json!({ "a": value })
+    }
+
+    #[test]
+    fn insert_at_max_nesting_depth_round_trips() {
+        let (conn, mut cache) = open_conn();
+        let doc = insert(&conn, &mut cache, "events", nested_doc(MAX_NESTING_DEPTH)).unwrap();
+
+        let read = query(&conn, "events").unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read.documents()[0].data(), doc.data());
+    }
+
+    #[test]
+    fn insert_beyond_max_nesting_depth_is_rejected() {
+        let (conn, mut cache) = open_conn();
+        insert(&conn, &mut cache, "events", json!({"ok": true})).unwrap();
+
+        let err = insert(
+            &conn,
+            &mut cache,
+            "events",
+            nested_doc(MAX_NESTING_DEPTH + 1),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Json(_)), "got: {err:?}");
+        assert!(err.to_string().contains("nested"), "got: {err}");
+
+        // The table is still fully readable.
+        assert_eq!(query(&conn, "events").unwrap().len(), 1);
+        assert_eq!(query_all(&conn, "events").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn update_beyond_max_nesting_depth_is_rejected() {
+        let (conn, mut cache) = open_conn();
+        let doc = insert(&conn, &mut cache, "events", json!({"n": 1})).unwrap();
+
+        let err = update(&conn, "events", doc.id(), nested_doc(MAX_NESTING_DEPTH + 1)).unwrap_err();
+        assert!(matches!(err, Error::Json(_)), "got: {err:?}");
+
+        // Nothing was written and the document still reads back.
+        assert_eq!(history_count(&conn, "events", doc.id()), 0);
+        assert_eq!(
+            get(&conn, "events", doc.id()).unwrap().get("n"),
+            Some(&json!(1))
+        );
+
+        // A patch at the limit is fine and the result is readable.
+        update(&conn, "events", doc.id(), nested_doc(MAX_NESTING_DEPTH)).unwrap();
+        assert_eq!(query(&conn, "events").unwrap().len(), 1);
     }
 
     // ------------------------------------------------------------------

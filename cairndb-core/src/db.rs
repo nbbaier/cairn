@@ -84,7 +84,9 @@ impl Database {
 
     /// Inserts a new document into `table`, auto-creating the table if needed.
     ///
-    /// `data` must be a JSON object; returns `Error::Json` for non-object inputs.
+    /// `data` must be a JSON object; returns `Error::Json` for non-object inputs
+    /// and for documents nested more than 127 levels deep, which could not be
+    /// read back.
     /// The document is assigned a UUIDv7 `_id` and the current timestamp.
     pub fn insert(&self, table: &str, data: Value) -> Result<Document> {
         let conn = self.conn();
@@ -95,6 +97,8 @@ impl Database {
     /// Updates an existing document in `table` using JSON Merge Patch (RFC 7396).
     ///
     /// Setting a key to `null` removes it from the document.
+    /// `patch` must be a JSON object, with the same nesting limit as
+    /// [`insert`](Self::insert); returns `Error::Json` otherwise.
     /// Returns `Error::TableNotFound` / `Error::DocumentNotFound` if the target doesn't exist.
     pub fn update(&self, table: &str, id: &str, patch: Value) -> Result<Document> {
         let conn = self.conn();
