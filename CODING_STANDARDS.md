@@ -2,9 +2,10 @@
 
 Read before writing or reviewing code. The hard invariants are blocking: a
 change that violates one is wrong regardless of anything else. The rules after
-them are judgement calls. Fmt, clippy (`-D warnings`), and tests are enforced
-by CI (`.github/workflows/ci.yml`); run them locally before pushing, and don't
-spend review on them.
+them are judgement calls. Fmt, clippy (`-D warnings`), tests, and rustdoc
+(`-D warnings`; every public item needs a doc comment) are enforced by CI
+(`.github/workflows/ci.yml`); run them locally before pushing, and don't spend
+review on them.
 
 ## Hard invariants
 
