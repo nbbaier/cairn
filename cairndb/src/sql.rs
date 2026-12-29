@@ -4,6 +4,8 @@ use crate::{Database, Result};
 
 pub(crate) fn execute(db: &Database, query: &str) -> Result<QueryResult> {
     let stmt = cairndb_parser::parse(query)?;
+    // No `_` arm: a new IR variant must fail to compile here until it is
+    // dispatched, rather than fall through to a runtime "unsupported".
     match stmt {
         cairndb_parser::Statement::CreateTable { table } => {
             db.create_table(&table)?;
@@ -48,9 +50,10 @@ pub(crate) fn execute(db: &Database, query: &str) -> Result<QueryResult> {
             db.delete(&table, &id)?;
             Ok(QueryResult::default())
         }
-        _ => Err(cairndb_parser::Error::Unsupported(
-            "statement type not yet implemented in dispatch".to_string(),
-        )
-        .into()),
+        cairndb_parser::Statement::Erase { table, filter } => {
+            let cairndb_parser::Filter::ById(id) = filter;
+            db.erase(&table, &id)?;
+            Ok(QueryResult::default())
+        }
     }
 }

@@ -1,3 +1,4 @@
+use crate::erase;
 use crate::error::Result;
 use crate::insert;
 use crate::ir::Statement;
@@ -10,13 +11,16 @@ pub fn parse(sql: &str) -> Result<Statement> {
         return Err(crate::error::Error::Parse("empty input".to_string()));
     }
 
-    // Detect statement type by first keyword. Custom parsers run before the
-    // temporal pre-processor and sqlparser-rs fallback (decision #18); INSERT
-    // is handled here, ERASE is still pending (#19).
+    // Detect statement type by first keyword. Custom parsers (INSERT, ERASE)
+    // run before the temporal pre-processor and sqlparser-rs fallback
+    // (decision #18). They get the untrimmed text, so error offsets index
+    // into what the caller wrote.
     let first = trimmed.split_whitespace().next().unwrap_or("");
     if first.eq_ignore_ascii_case("INSERT") {
-        // The untrimmed text, so error offsets index into what the caller wrote.
         return insert::parse_insert(sql);
+    }
+    if first.eq_ignore_ascii_case("ERASE") {
+        return erase::parse_erase(sql);
     }
 
     // Everything else routes to sqlparser-rs, after stripping the
@@ -118,6 +122,35 @@ mod tests {
         let err = parse("DELETE FROM t WHERE _id = 'x' FOR SYSTEM_TIME ALL").unwrap_err();
         assert!(matches!(err, crate::error::Error::Parse(_)));
         assert!(err.to_string().contains("only valid on SELECT"));
+    }
+
+    #[test]
+    fn parse_erase_routes_to_custom_parser() {
+        for sql in [
+            "ERASE FROM events WHERE _id = 'abc'",
+            "  erase from events where _id = 'abc';  ",
+        ] {
+            assert_eq!(
+                parse(sql).unwrap(),
+                Statement::Erase {
+                    table: "events".to_string(),
+                    filter: crate::ir::Filter::ById("abc".to_string()),
+                },
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_erase_id_containing_temporal_keywords_is_data() {
+        let stmt = parse("ERASE FROM t WHERE _id = 'FOR SYSTEM_TIME ALL'").unwrap();
+        assert_eq!(
+            stmt,
+            Statement::Erase {
+                table: "t".to_string(),
+                filter: crate::ir::Filter::ById("FOR SYSTEM_TIME ALL".to_string()),
+            }
+        );
     }
 
     #[test]

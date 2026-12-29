@@ -2,6 +2,7 @@ pub mod error;
 pub mod ir;
 
 mod doc_literal;
+mod erase;
 mod insert;
 mod parse;
 mod scanner;
