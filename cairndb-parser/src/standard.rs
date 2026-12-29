@@ -44,6 +44,10 @@ pub(crate) fn parse_standard(sql: &str, temporal: Option<TemporalClause>) -> Res
             }
             parse_update(&table, assignments, selection.as_ref())
         }
+        ast::Statement::Delete(delete) => {
+            reject_temporal(&temporal)?;
+            parse_delete(delete)
+        }
         _ => {
             reject_temporal(&temporal)?;
             Err(Error::Unsupported(format!(
@@ -358,6 +362,47 @@ fn parse_update(
         data,
         filter,
     })
+}
+
+/// `DELETE FROM <table> WHERE _id = '<id>'`: a soft delete of one document.
+fn parse_delete(delete: ast::Delete) -> Result<Statement> {
+    // Destructured without `..`, as in `parse_select`.
+    let ast::Delete {
+        tables,
+        from,
+        using,
+        selection,
+        returning,
+        order_by,
+        limit,
+    } = delete;
+
+    unsupported_if(!tables.is_empty(), "multi-table DELETE is not supported")?;
+    unsupported_if(using.is_some(), "DELETE ... USING is not supported")?;
+    unsupported_if(returning.is_some(), "RETURNING is not supported")?;
+    unsupported_if(!order_by.is_empty(), "ORDER BY is not supported")?;
+    unsupported_if(limit.is_some(), "LIMIT is not supported")?;
+
+    let ast::FromTable::WithFromKeyword(from) = from else {
+        return Err(Error::Unsupported(
+            "DELETE without FROM is not supported".to_string(),
+        ));
+    };
+    let [table] = from.as_slice() else {
+        return Err(Error::Unsupported(
+            "multi-table DELETE is not supported".to_string(),
+        ));
+    };
+    let table = plain_table(table)?;
+
+    let Some(selection) = selection else {
+        return Err(Error::Unsupported(
+            "DELETE requires WHERE _id = '<id>'".to_string(),
+        ));
+    };
+    let filter = parse_id_filter(&selection)?;
+
+    Ok(Statement::Delete { table, filter })
 }
 
 /// Converts a literal SQL expression (as produced by sqlparser-rs) to a JSON
@@ -1050,6 +1095,68 @@ mod tests {
             Some(TemporalClause::All),
         )
         .unwrap_err();
+        assert!(matches!(err, Error::Parse(_)));
+        assert!(err.to_string().contains("only valid on SELECT"));
+    }
+
+    // ------------------------------------------------------------------
+    // DELETE
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn delete_by_id() {
+        for sql in [
+            "DELETE FROM events WHERE _id = 'abc'",
+            "delete from events where _id = 'abc';",
+            r#"DELETE FROM "events" WHERE _id = 'abc'"#,
+        ] {
+            assert_eq!(
+                parse_standard(sql, None).unwrap(),
+                Statement::Delete {
+                    table: "events".to_string(),
+                    filter: Filter::ById("abc".to_string()),
+                },
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn delete_unsupported_forms_rejected_by_name() {
+        for (sql, construct) in [
+            ("DELETE FROM t", "DELETE requires WHERE _id"),
+            ("DELETE FROM t WHERE x = 1", "arbitrary WHERE"),
+            (
+                "DELETE FROM t WHERE _id = 'x' OR _id = 'y'",
+                "arbitrary WHERE",
+            ),
+            ("DELETE FROM t WHERE _id = 'x' AND 1 = 1", "arbitrary WHERE"),
+            ("DELETE FROM t USING u WHERE _id = 'x'", "USING"),
+            ("DELETE FROM t WHERE _id = 'x' RETURNING *", "RETURNING"),
+            ("DELETE FROM t WHERE _id = 'x' ORDER BY a", "ORDER BY"),
+            ("DELETE FROM t WHERE _id = 'x' LIMIT 1", "LIMIT"),
+            ("DELETE FROM t AS a WHERE _id = 'x'", "aliases"),
+            ("DELETE FROM s.t WHERE _id = 'x'", "qualified table names"),
+            ("DELETE FROM t, u WHERE _id = 'x'", "multi-table DELETE"),
+            ("DELETE t FROM t WHERE _id = 'x'", "multi-table DELETE"),
+        ] {
+            let err = parse_standard(sql, None).unwrap_err();
+            assert!(matches!(err, Error::Unsupported(_)), "{sql}: {err}");
+            assert!(err.to_string().contains(construct), "{sql}: {err}");
+        }
+    }
+
+    #[test]
+    fn delete_invalid_table_name_is_a_parse_error() {
+        let err = parse_standard(r#"DELETE FROM "bad name" WHERE _id = 'x'"#, None).unwrap_err();
+        assert!(matches!(err, Error::Parse(_)));
+        assert!(err.to_string().contains("invalid table name"));
+    }
+
+    #[test]
+    fn delete_with_temporal_clause_rejected() {
+        let err =
+            parse_standard("DELETE FROM t WHERE _id = 'x'", Some(TemporalClause::All)).unwrap_err();
         assert!(matches!(err, Error::Parse(_)));
         assert!(err.to_string().contains("only valid on SELECT"));
     }

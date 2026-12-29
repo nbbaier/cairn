@@ -43,6 +43,11 @@ pub(crate) fn execute(db: &Database, query: &str) -> Result<QueryResult> {
                 .update(&table, &id, serde_json::Value::Object(data))?
                 .into())
         }
+        cairndb_parser::Statement::Delete { table, filter } => {
+            let cairndb_parser::Filter::ById(id) = filter;
+            db.delete(&table, &id)?;
+            Ok(QueryResult::default())
+        }
         _ => Err(cairndb_parser::Error::Unsupported(
             "statement type not yet implemented in dispatch".to_string(),
         )

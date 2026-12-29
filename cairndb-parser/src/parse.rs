@@ -102,6 +102,25 @@ mod tests {
     }
 
     #[test]
+    fn parse_delete() {
+        let stmt = parse("DELETE FROM events WHERE _id = 'abc'").unwrap();
+        assert_eq!(
+            stmt,
+            Statement::Delete {
+                table: "events".to_string(),
+                filter: crate::ir::Filter::ById("abc".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_delete_with_for_system_time_is_rejected() {
+        let err = parse("DELETE FROM t WHERE _id = 'x' FOR SYSTEM_TIME ALL").unwrap_err();
+        assert!(matches!(err, crate::error::Error::Parse(_)));
+        assert!(err.to_string().contains("only valid on SELECT"));
+    }
+
+    #[test]
     fn parse_insert_routes_to_custom_parser() {
         let stmt = parse("INSERT INTO events (name) VALUES ('x')").unwrap();
         let mut data = serde_json::Map::new();
