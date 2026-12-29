@@ -5,6 +5,16 @@ on:
     branches: [main]
   pull_request:
 
+# The job only reads the repository.
+permissions:
+  contents: read
+
+# A newer push to a pull request supersedes the run in progress. Runs on main
+# are never cancelled, so every commit there gets a result.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -19,7 +29,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Format
         run: cargo fmt --check
+      # --locked fails the build if Cargo.lock is out of date, instead of
+      # silently resolving different dependency versions than the ones committed.
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
+      - name: Docs
+        run: cargo doc --workspace --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
