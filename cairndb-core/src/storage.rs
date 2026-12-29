@@ -49,78 +49,125 @@ fn doc_exists(conn: &Connection, table_name: &str, id: &str) -> Result<bool> {
     Ok(count > 0)
 }
 
+/// A `_T_current` row as selected by [`CURRENT_COLUMNS`].
+type CurrentRow = (String, String, i64, i64);
+
+/// A `_T_history` row as selected by [`HISTORY_COLUMNS`].
+type HistoryRow = (String, String, i64, i64, i64, String);
+
+/// Column list every current-row read selects, in [`CurrentRow`] order.
+const CURRENT_COLUMNS: &str = "_id, json(_data), _valid_from, _txn_id";
+
+/// Column list every history-row read selects, in [`HistoryRow`] order.
+const HISTORY_COLUMNS: &str = "_id, json(_data), _valid_from, _txn_id, _valid_to, _op";
+
+/// Maps a row selected with [`CURRENT_COLUMNS`]; for use inside `query_map`.
+fn current_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CurrentRow> {
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+}
+
+/// Maps a row selected with [`HISTORY_COLUMNS`]; for use inside `query_map`.
+fn history_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+    ))
+}
+
+/// Parses a stored `_data` payload, which must be a JSON object.
+///
+/// Anything else means the file was modified outside cairndb and surfaces as
+/// `Error::CorruptedData`.
+fn parse_data(table: &str, id: &str, data_str: &str) -> Result<Map<String, Value>> {
+    match serde_json::from_str(data_str)? {
+        Value::Object(map) => Ok(map),
+        _ => Err(Error::CorruptedData(format!(
+            "document '{id}' in table '{table}': _data is not a JSON object"
+        ))),
+    }
+}
+
+/// Builds a current-state [`Document`] from a raw row.
+fn materialize_current(
+    table: &str,
+    (id, data_str, valid_from, txn_id): CurrentRow,
+) -> Result<Document> {
+    let map = parse_data(table, &id, &data_str)?;
+    Ok(Document::new(id, map, valid_from, txn_id))
+}
+
+/// Builds a history [`Document`] (with `op` / `valid_to` metadata) from a raw row.
+fn materialize_history(
+    table: &str,
+    (id, data_str, valid_from, txn_id, valid_to, op): HistoryRow,
+) -> Result<Document> {
+    let map = parse_data(table, &id, &data_str)?;
+    Ok(Document::new_history(
+        id, map, valid_from, txn_id, op, valid_to,
+    ))
+}
+
+/// Runs `sql` (which must select [`CURRENT_COLUMNS`]) and materializes every row.
+fn read_current_rows(
+    conn: &Connection,
+    table: &str,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<Document>> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt
+        .query_map(params, current_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(|row| materialize_current(table, row))
+        .collect()
+}
+
+/// Runs `sql` (which must select [`HISTORY_COLUMNS`]) and materializes every row.
+fn read_history_rows(
+    conn: &Connection,
+    table: &str,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<Document>> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt
+        .query_map(params, history_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter()
+        .map(|row| materialize_history(table, row))
+        .collect()
+}
+
 /// Reads a single document from `_T_current` by `id`.
 ///
 /// Returns `Error::DocumentNotFound` if no row is found.
 fn read_current_doc(conn: &Connection, table_name: &str, id: &str) -> Result<Document> {
     let result = conn.query_row(
-        &format!(
-            "SELECT _id, json(_data), _valid_from, _txn_id \
-             FROM _{table_name}_current WHERE _id = ?1"
-        ),
+        &format!("SELECT {CURRENT_COLUMNS} FROM _{table_name}_current WHERE _id = ?1"),
         rusqlite::params![id],
-        |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-            ))
-        },
+        current_row,
     );
 
-    let (doc_id, data_str, valid_from, txn_id) = match result {
-        Ok(row) => row,
-        Err(rusqlite::Error::QueryReturnedNoRows) => {
-            return Err(Error::DocumentNotFound(id.to_string()))
-        }
-        Err(e) => return Err(Error::Sqlite(e)),
-    };
-
-    let data_val: Value = serde_json::from_str(&data_str)?;
-    let map = match data_val {
-        Value::Object(m) => m,
-        _ => {
-            return Err(Error::CorruptedData(format!(
-                "document '{doc_id}' in table '{table_name}': _data is not a JSON object"
-            )))
-        }
-    };
-    Ok(Document::new(doc_id, map, valid_from, txn_id))
+    match result {
+        Ok(row) => materialize_current(table_name, row),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Err(Error::DocumentNotFound(id.to_string())),
+        Err(e) => Err(Error::Sqlite(e)),
+    }
 }
 
 /// Reads all documents from `_T_current`.
 fn read_all_current(conn: &Connection, table_name: &str) -> Result<Vec<Document>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT _id, json(_data), _valid_from, _txn_id FROM _{table_name}_current"
-    ))?;
-
-    let raw_rows: Vec<(String, String, i64, i64)> = stmt
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-
-    raw_rows
-        .into_iter()
-        .map(|(id, data_str, valid_from, txn_id)| {
-            let data_val: Value = serde_json::from_str(&data_str)?;
-            let map = match data_val {
-                Value::Object(m) => m,
-                _ => {
-                    return Err(Error::CorruptedData(format!(
-                        "document '{id}' in table '{table_name}': _data is not a JSON object"
-                    )))
-                }
-            };
-            Ok(Document::new(id, map, valid_from, txn_id))
-        })
-        .collect()
+    read_current_rows(
+        conn,
+        table_name,
+        &format!("SELECT {CURRENT_COLUMNS} FROM _{table_name}_current"),
+        [],
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -348,46 +395,13 @@ pub(crate) fn query_all(conn: &Connection, table: &str) -> Result<QueryResult> {
         return Err(Error::TableNotFound(table.to_string()));
     }
 
-    let mut docs = Vec::new();
-
-    // History rows: include _op and _valid_to metadata
-    {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT _id, json(_data), _valid_from, _txn_id, _valid_to, _op \
-             FROM _{table}_history \
-             ORDER BY _valid_from"
-        ))?;
-
-        let raw: Vec<(String, String, i64, i64, i64, String)> = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, String>(5)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-
-        for (id, data_str, valid_from, txn_id, valid_to, op) in raw {
-            let data_val: Value = serde_json::from_str(&data_str)?;
-            let map = match data_val {
-                Value::Object(m) => m,
-                _ => {
-                    return Err(Error::CorruptedData(format!(
-                        "document '{id}' in table '{table}': _data is not a JSON object"
-                    )))
-                }
-            };
-            docs.push(Document::new_history(
-                id, map, valid_from, txn_id, op, valid_to,
-            ));
-        }
-    }
-
-    // Current rows: no _op / _valid_to metadata
+    // History rows carry _op / _valid_to metadata; current rows do not.
+    let mut docs = read_history_rows(
+        conn,
+        table,
+        &format!("SELECT {HISTORY_COLUMNS} FROM _{table}_history ORDER BY _valid_from"),
+        [],
+    )?;
     docs.extend(read_all_current(conn, table)?);
 
     Ok(QueryResult::new(docs))
@@ -410,77 +424,25 @@ pub(crate) fn query_at(conn: &Connection, table: &str, timestamp_iso: &str) -> R
     }
 
     let ts = iso8601_to_epoch_ms(timestamp_iso)?;
-    let mut docs = Vec::new();
 
-    // History rows: existed at ts
-    {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT _id, json(_data), _valid_from, _txn_id, _valid_to, _op \
-             FROM _{table}_history \
+    // History rows that were current at ts.
+    let mut docs = read_history_rows(
+        conn,
+        table,
+        &format!(
+            "SELECT {HISTORY_COLUMNS} FROM _{table}_history \
              WHERE _valid_from <= ?1 AND _valid_to > ?1"
-        ))?;
+        ),
+        rusqlite::params![ts],
+    )?;
 
-        let raw: Vec<(String, String, i64, i64, i64, String)> = stmt
-            .query_map(rusqlite::params![ts], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, String>(5)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-
-        for (id, data_str, valid_from, txn_id, valid_to, op) in raw {
-            let data_val: Value = serde_json::from_str(&data_str)?;
-            let map = match data_val {
-                Value::Object(m) => m,
-                _ => {
-                    return Err(Error::CorruptedData(format!(
-                        "document '{id}' in table '{table}': _data is not a JSON object"
-                    )))
-                }
-            };
-            docs.push(Document::new_history(
-                id, map, valid_from, txn_id, op, valid_to,
-            ));
-        }
-    }
-
-    // Current rows: existed at ts
-    {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT _id, json(_data), _valid_from, _txn_id \
-             FROM _{table}_current \
-             WHERE _valid_from <= ?1"
-        ))?;
-
-        let raw: Vec<(String, String, i64, i64)> = stmt
-            .query_map(rusqlite::params![ts], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-
-        for (id, data_str, valid_from, txn_id) in raw {
-            let data_val: Value = serde_json::from_str(&data_str)?;
-            let map = match data_val {
-                Value::Object(m) => m,
-                _ => {
-                    return Err(Error::CorruptedData(format!(
-                        "document '{id}' in table '{table}': _data is not a JSON object"
-                    )))
-                }
-            };
-            docs.push(Document::new(id, map, valid_from, txn_id));
-        }
-    }
+    // Current rows that already existed at ts.
+    docs.extend(read_current_rows(
+        conn,
+        table,
+        &format!("SELECT {CURRENT_COLUMNS} FROM _{table}_current WHERE _valid_from <= ?1"),
+        rusqlite::params![ts],
+    )?);
 
     Ok(QueryResult::new(docs))
 }
@@ -512,77 +474,24 @@ pub(crate) fn query_between(
         return Ok(QueryResult::new(vec![]));
     }
 
-    let mut docs = Vec::new();
-
-    // History rows: active during [from, to)
-    {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT _id, json(_data), _valid_from, _txn_id, _valid_to, _op \
-             FROM _{table}_history \
+    // History rows active during [from, to).
+    let mut docs = read_history_rows(
+        conn,
+        table,
+        &format!(
+            "SELECT {HISTORY_COLUMNS} FROM _{table}_history \
              WHERE _valid_from < ?2 AND _valid_to > ?1"
-        ))?;
+        ),
+        rusqlite::params![from_ts, to_ts],
+    )?;
 
-        let raw: Vec<(String, String, i64, i64, i64, String)> = stmt
-            .query_map(rusqlite::params![from_ts, to_ts], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, String>(5)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-
-        for (id, data_str, valid_from, txn_id, valid_to, op) in raw {
-            let data_val: Value = serde_json::from_str(&data_str)?;
-            let map = match data_val {
-                Value::Object(m) => m,
-                _ => {
-                    return Err(Error::CorruptedData(format!(
-                        "document '{id}' in table '{table}': _data is not a JSON object"
-                    )))
-                }
-            };
-            docs.push(Document::new_history(
-                id, map, valid_from, txn_id, op, valid_to,
-            ));
-        }
-    }
-
-    // Current rows: active during [from, to)
-    {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT _id, json(_data), _valid_from, _txn_id \
-             FROM _{table}_current \
-             WHERE _valid_from < ?1"
-        ))?;
-
-        let raw: Vec<(String, String, i64, i64)> = stmt
-            .query_map(rusqlite::params![to_ts], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-
-        for (id, data_str, valid_from, txn_id) in raw {
-            let data_val: Value = serde_json::from_str(&data_str)?;
-            let map = match data_val {
-                Value::Object(m) => m,
-                _ => {
-                    return Err(Error::CorruptedData(format!(
-                        "document '{id}' in table '{table}': _data is not a JSON object"
-                    )))
-                }
-            };
-            docs.push(Document::new(id, map, valid_from, txn_id));
-        }
-    }
+    // Current rows that started before the end of the range.
+    docs.extend(read_current_rows(
+        conn,
+        table,
+        &format!("SELECT {CURRENT_COLUMNS} FROM _{table}_current WHERE _valid_from < ?1"),
+        rusqlite::params![to_ts],
+    )?);
 
     Ok(QueryResult::new(docs))
 }
