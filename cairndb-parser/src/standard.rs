@@ -133,193 +133,135 @@ fn parse_create_table(ct: ast::CreateTable) -> Result<Statement> {
         ));
     }
 
-    let parts = &ct.name.0;
-    if parts.len() != 1 {
-        return Err(Error::Unsupported(
-            "qualified table names are not supported".to_string(),
-        ));
-    }
-    let ident = parts[0]
-        .as_ident()
-        .ok_or_else(|| Error::Parse("expected a simple identifier for table name".to_string()))?;
-    let table = ident.value.clone();
+    let table = table_name(&ct.name)?;
 
     Ok(Statement::CreateTable { table })
 }
 
 fn parse_select(query: Box<ast::Query>, temporal: Option<TemporalClause>) -> Result<Statement> {
-    if query.with.is_some() {
+    // `Query` and `Select` are destructured without `..` so that a clause a
+    // newer sqlparser-rs adds is a compile error here rather than a clause
+    // this function silently ignores.
+    let ast::Query {
+        with,
+        body,
+        order_by,
+        limit,
+        limit_by,
+        offset,
+        fetch,
+        locks,
+        for_clause,
+        settings,
+        format_clause,
+    } = *query;
+
+    unsupported_if(
+        with.is_some(),
+        "WITH (common table expressions) is not supported",
+    )?;
+    unsupported_if(order_by.is_some(), "ORDER BY is not supported")?;
+    unsupported_if(limit.is_some(), "LIMIT is not supported")?;
+    unsupported_if(!limit_by.is_empty(), "LIMIT BY is not supported")?;
+    unsupported_if(offset.is_some(), "OFFSET is not supported")?;
+    unsupported_if(fetch.is_some(), "FETCH is not supported")?;
+    unsupported_if(!locks.is_empty(), "FOR UPDATE/SHARE is not supported")?;
+    unsupported_if(for_clause.is_some(), "FOR XML/JSON is not supported")?;
+    unsupported_if(settings.is_some(), "SETTINGS is not supported")?;
+    unsupported_if(format_clause.is_some(), "FORMAT is not supported")?;
+
+    let ast::SetExpr::Select(select) = *body else {
         return Err(Error::Unsupported(
-            "WITH (common table expressions) is not supported".to_string(),
+            "set operations (UNION/EXCEPT/INTERSECT) are not supported".to_string(),
         ));
-    }
+    };
+    let ast::Select {
+        select_token: _,
+        distinct,
+        top,
+        // Only meaningful alongside `top`/`distinct`, both rejected below.
+        top_before_distinct: _,
+        projection,
+        into,
+        from,
+        lateral_views,
+        prewhere,
+        selection,
+        group_by,
+        cluster_by,
+        distribute_by,
+        sort_by,
+        having,
+        named_window,
+        qualify,
+        // Only meaningful alongside `named_window`/`qualify`, both rejected below.
+        window_before_qualify: _,
+        value_table_mode,
+        connect_by,
+        flavor,
+    } = *select;
 
-    if query.order_by.is_some() {
-        return Err(Error::Unsupported("ORDER BY is not supported".to_string()));
-    }
+    unsupported_if(
+        !matches!(flavor, ast::SelectFlavor::Standard),
+        "FROM-first SELECT is not supported",
+    )?;
+    unsupported_if(distinct.is_some(), "DISTINCT is not supported")?;
+    unsupported_if(top.is_some(), "TOP is not supported")?;
+    unsupported_if(into.is_some(), "SELECT INTO is not supported")?;
 
-    if query.limit.is_some() {
-        return Err(Error::Unsupported("LIMIT is not supported".to_string()));
-    }
+    let plain_wildcard = matches!(
+        projection.as_slice(),
+        [ast::SelectItem::Wildcard(ast::WildcardAdditionalOptions {
+            wildcard_token: _,
+            opt_ilike: None,
+            opt_exclude: None,
+            opt_except: None,
+            opt_replace: None,
+            opt_rename: None,
+        })]
+    );
+    unsupported_if(
+        !plain_wildcard,
+        "projections are not supported (only SELECT * is supported)",
+    )?;
 
-    if !query.limit_by.is_empty() {
-        return Err(Error::Unsupported("LIMIT BY is not supported".to_string()));
-    }
+    unsupported_if(!lateral_views.is_empty(), "LATERAL VIEW is not supported")?;
+    unsupported_if(prewhere.is_some(), "PREWHERE is not supported")?;
 
-    if query.offset.is_some() {
-        return Err(Error::Unsupported("OFFSET is not supported".to_string()));
-    }
-
-    if query.fetch.is_some() {
-        return Err(Error::Unsupported("FETCH is not supported".to_string()));
-    }
-
-    if !query.locks.is_empty() {
-        return Err(Error::Unsupported(
-            "FOR UPDATE/SHARE is not supported".to_string(),
-        ));
-    }
-
-    if query.for_clause.is_some() {
-        return Err(Error::Unsupported(
-            "FOR XML/JSON is not supported".to_string(),
-        ));
-    }
-
-    if query.settings.is_some() {
-        return Err(Error::Unsupported("SETTINGS is not supported".to_string()));
-    }
-
-    if query.format_clause.is_some() {
-        return Err(Error::Unsupported("FORMAT is not supported".to_string()));
-    }
-
-    let select = match *query.body {
-        ast::SetExpr::Select(select) => select,
+    let table = match from.as_slice() {
+        [table] => plain_table(table)?,
+        [] => {
+            return Err(Error::Unsupported(
+                "SELECT without FROM is not supported".to_string(),
+            ));
+        }
         _ => {
             return Err(Error::Unsupported(
-                "set operations (UNION/EXCEPT/INTERSECT) are not supported".to_string(),
+                "joins are not supported (only a single table is supported)".to_string(),
             ));
         }
     };
 
-    if select.distinct.is_some() {
-        return Err(Error::Unsupported("DISTINCT is not supported".to_string()));
-    }
-
-    if select.top.is_some() {
-        return Err(Error::Unsupported("TOP is not supported".to_string()));
-    }
-
-    if select.into.is_some() {
-        return Err(Error::Unsupported(
-            "SELECT INTO is not supported".to_string(),
-        ));
-    }
-
-    if select.projection.len() != 1 || !matches!(select.projection[0], ast::SelectItem::Wildcard(_))
-    {
-        return Err(Error::Unsupported(
-            "projections are not supported (only SELECT * is supported)".to_string(),
-        ));
-    }
-
-    if !select.lateral_views.is_empty() {
-        return Err(Error::Unsupported(
-            "LATERAL VIEW is not supported".to_string(),
-        ));
-    }
-
-    if select.prewhere.is_some() {
-        return Err(Error::Unsupported("PREWHERE is not supported".to_string()));
-    }
-
-    if select.from.len() != 1 {
-        return Err(Error::Unsupported(
-            "joins are not supported (only a single table is supported)".to_string(),
-        ));
-    }
-    let table_with_joins = &select.from[0];
-    if !table_with_joins.joins.is_empty() {
-        return Err(Error::Unsupported("joins are not supported".to_string()));
-    }
-
-    let table = match &table_with_joins.relation {
-        ast::TableFactor::Table { name, alias, .. } => {
-            if alias.is_some() {
-                return Err(Error::Unsupported(
-                    "table aliases are not supported".to_string(),
-                ));
-            }
-            let parts = &name.0;
-            if parts.len() != 1 {
-                return Err(Error::Unsupported(
-                    "qualified table names are not supported".to_string(),
-                ));
-            }
-            let ident = parts[0].as_ident().ok_or_else(|| {
-                Error::Parse("expected a simple identifier for table name".to_string())
-            })?;
-            ident.value.clone()
-        }
-        _ => {
-            return Err(Error::Unsupported(
-                "only plain table references are supported in FROM".to_string(),
-            ));
-        }
-    };
-
-    let group_by_present = match &select.group_by {
+    let group_by_present = match &group_by {
         ast::GroupByExpr::All(_) => true,
         ast::GroupByExpr::Expressions(exprs, modifiers) => {
             !exprs.is_empty() || !modifiers.is_empty()
         }
     };
-    if group_by_present {
-        return Err(Error::Unsupported("GROUP BY is not supported".to_string()));
-    }
+    unsupported_if(group_by_present, "GROUP BY is not supported")?;
+    unsupported_if(!cluster_by.is_empty(), "CLUSTER BY is not supported")?;
+    unsupported_if(!distribute_by.is_empty(), "DISTRIBUTE BY is not supported")?;
+    unsupported_if(!sort_by.is_empty(), "SORT BY is not supported")?;
+    unsupported_if(having.is_some(), "HAVING is not supported")?;
+    unsupported_if(!named_window.is_empty(), "WINDOW is not supported")?;
+    unsupported_if(qualify.is_some(), "QUALIFY is not supported")?;
+    unsupported_if(
+        value_table_mode.is_some(),
+        "SELECT AS VALUE/STRUCT is not supported",
+    )?;
+    unsupported_if(connect_by.is_some(), "CONNECT BY is not supported")?;
 
-    if !select.cluster_by.is_empty() {
-        return Err(Error::Unsupported(
-            "CLUSTER BY is not supported".to_string(),
-        ));
-    }
-
-    if !select.distribute_by.is_empty() {
-        return Err(Error::Unsupported(
-            "DISTRIBUTE BY is not supported".to_string(),
-        ));
-    }
-
-    if !select.sort_by.is_empty() {
-        return Err(Error::Unsupported("SORT BY is not supported".to_string()));
-    }
-
-    if select.having.is_some() {
-        return Err(Error::Unsupported("HAVING is not supported".to_string()));
-    }
-
-    if !select.named_window.is_empty() {
-        return Err(Error::Unsupported("WINDOW is not supported".to_string()));
-    }
-
-    if select.qualify.is_some() {
-        return Err(Error::Unsupported("QUALIFY is not supported".to_string()));
-    }
-
-    if select.value_table_mode.is_some() {
-        return Err(Error::Unsupported(
-            "SELECT AS VALUE/STRUCT is not supported".to_string(),
-        ));
-    }
-
-    if select.connect_by.is_some() {
-        return Err(Error::Unsupported(
-            "CONNECT BY is not supported".to_string(),
-        ));
-    }
-
-    let filter = match &select.selection {
+    let filter = match &selection {
         None => None,
         Some(expr) => Some(parse_id_filter(expr)?),
     };
@@ -335,6 +277,77 @@ fn parse_select(query: Box<ast::Query>, temporal: Option<TemporalClause>) -> Res
         filter,
         temporal,
     })
+}
+
+/// `Err(Unsupported(message))` if the construct `message` names is present.
+fn unsupported_if(present: bool, message: &str) -> Result<()> {
+    if present {
+        Err(Error::Unsupported(message.to_string()))
+    } else {
+        Ok(())
+    }
+}
+
+/// Extracts the table name from a table reference that must be nothing more
+/// than a single unqualified name: no join, alias, table function, hint,
+/// sampling or other modifier.
+///
+/// The `Table` variant is matched without `..` for the same reason as in
+/// [`parse_select`]: an unknown modifier must not be silently dropped.
+fn plain_table(table: &ast::TableWithJoins) -> Result<String> {
+    unsupported_if(!table.joins.is_empty(), "joins are not supported")?;
+
+    let ast::TableFactor::Table {
+        name,
+        alias,
+        args,
+        with_hints,
+        version,
+        with_ordinality,
+        partitions,
+        json_path,
+        sample,
+        index_hints,
+    } = &table.relation
+    else {
+        return Err(Error::Unsupported(
+            "only plain table references are supported in FROM".to_string(),
+        ));
+    };
+
+    unsupported_if(alias.is_some(), "table aliases are not supported")?;
+    unsupported_if(args.is_some(), "table-valued functions are not supported")?;
+    unsupported_if(
+        !with_hints.is_empty(),
+        "table hints (WITH (...)) are not supported",
+    )?;
+    unsupported_if(version.is_some(), "table version clauses are not supported")?;
+    unsupported_if(*with_ordinality, "WITH ORDINALITY is not supported")?;
+    unsupported_if(
+        !partitions.is_empty(),
+        "PARTITION selection is not supported",
+    )?;
+    unsupported_if(
+        json_path.is_some(),
+        "JSON paths on tables are not supported",
+    )?;
+    unsupported_if(sample.is_some(), "TABLESAMPLE is not supported")?;
+    unsupported_if(!index_hints.is_empty(), "index hints are not supported")?;
+
+    table_name(name)
+}
+
+/// Extracts a single unqualified table name.
+fn table_name(name: &ast::ObjectName) -> Result<String> {
+    let [part] = name.0.as_slice() else {
+        return Err(Error::Unsupported(
+            "qualified table names are not supported".to_string(),
+        ));
+    };
+    let ident = part
+        .as_ident()
+        .ok_or_else(|| Error::Parse("expected a simple identifier for table name".to_string()))?;
+    Ok(ident.value.clone())
 }
 
 /// Accepts only `_id = '<string>'`, matching decision #16/#18's minimal
@@ -587,6 +600,81 @@ mod tests {
         let err = parse_standard("SELECT * FROM events e", None).unwrap_err();
         assert!(matches!(err, Error::Unsupported(_)));
         assert!(err.to_string().contains("aliases"));
+    }
+
+    #[test]
+    fn select_table_modifiers_rejected() {
+        for (sql, construct) in [
+            ("SELECT * FROM events(1)", "table-valued functions"),
+            ("SELECT * FROM events WITH (NOLOCK)", "table hints"),
+            ("SELECT * FROM events TABLESAMPLE (10)", "TABLESAMPLE"),
+            ("SELECT * FROM events WITH ORDINALITY", "WITH ORDINALITY"),
+        ] {
+            let err = parse_standard(sql, None).unwrap_err();
+            assert!(matches!(err, Error::Unsupported(_)), "{sql}: {err}");
+            assert!(err.to_string().contains(construct), "{sql}: {err}");
+        }
+    }
+
+    #[test]
+    fn select_qualified_table_name_rejected() {
+        let err = parse_standard("SELECT * FROM main.events", None).unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)));
+        assert!(err.to_string().contains("qualified table names"));
+    }
+
+    #[test]
+    fn select_derived_table_rejected() {
+        let err = parse_standard("SELECT * FROM (SELECT * FROM events) AS e", None).unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)));
+        assert!(err.to_string().contains("plain table references"));
+    }
+
+    #[test]
+    fn select_without_from_rejected() {
+        let err = parse_standard("SELECT *", None).unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)));
+        assert!(err.to_string().contains("without FROM"), "error was: {err}");
+    }
+
+    #[test]
+    fn select_comma_join_rejected() {
+        let err = parse_standard("SELECT * FROM events, other", None).unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)));
+        assert!(err.to_string().contains("joins"));
+    }
+
+    #[test]
+    fn select_all_is_plain_select() {
+        // `ALL` is the default set quantifier; it changes nothing.
+        assert_eq!(
+            parse_standard("SELECT ALL * FROM events", None).unwrap(),
+            parse_standard("SELECT * FROM events", None).unwrap()
+        );
+    }
+
+    #[test]
+    fn select_distinct_rejected() {
+        let err = parse_standard("SELECT DISTINCT * FROM events", None).unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)));
+        assert!(err.to_string().contains("DISTINCT"));
+    }
+
+    #[test]
+    fn select_having_and_cte_and_union_rejected() {
+        for (sql, construct) in [
+            ("SELECT * FROM events HAVING 1 = 1", "HAVING"),
+            ("WITH c AS (SELECT * FROM events) SELECT * FROM c", "WITH"),
+            (
+                "SELECT * FROM events UNION SELECT * FROM other",
+                "set operations",
+            ),
+            ("SELECT * FROM events FOR UPDATE", "FOR UPDATE"),
+        ] {
+            let err = parse_standard(sql, None).unwrap_err();
+            assert!(matches!(err, Error::Unsupported(_)), "{sql}: {err}");
+            assert!(err.to_string().contains(construct), "{sql}: {err}");
+        }
     }
 
     #[test]
