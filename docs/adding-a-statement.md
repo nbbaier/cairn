@@ -9,24 +9,35 @@ the test that proves the step.
 `parse()` picks a parser by the first keyword:
 
 - **Custom parser** for syntax `sqlparser-rs` can't handle (Decision #18):
-  INSERT today (`insert.rs`), ERASE next (`erase.rs`, not yet written; #19).
-  Add an `eq_ignore_ascii_case` branch *before* the temporal stripper.
+  INSERT (`insert.rs`) and ERASE (`erase.rs`). Add an `eq_ignore_ascii_case`
+  branch *before* the temporal stripper, and pass it the untrimmed `sql` so
+  error offsets index into what the caller wrote.
 - **Everything else** falls through to `temporal::strip_system_time()` and then
-  `standard::parse_standard()`. UPDATE and DELETE need no routing change.
+  `standard::parse_standard()`. A statement `sqlparser-rs` already parses
+  (as SELECT, UPDATE, DELETE and CREATE TABLE do) needs no routing change.
 
 ## 2. Parse it
 
 **Via sqlparser** (`standard.rs`): add an arm to the `match stmt` in
 `parse_standard()` and a `parse_<stmt>()` function modelled on
-`parse_select()`: reject every unsupported clause explicitly with
-`Error::Unsupported("<clause> is not supported")`, then build the IR. Reject a
-`temporal` clause on anything but SELECT, the way the existing arms do. For a
-`WHERE _id = '<id>'` filter, reuse `parse_id_filter()`.
+`parse_delete()` (small) or `parse_select()` (the full treatment):
 
-**Custom** (`insert.rs`, future `erase.rs`): copy `insert.rs`'s shape. Reuse its
-`Scanner` instead of writing a second tokenizer; it is private to `insert.rs`,
-so make it `pub(crate)` or move it to a shared module first. Register the new
-module in `lib.rs` (`mod <stmt>;`, private).
+- Destructure the sqlparser struct **without `..`** and reject every
+  unsupported clause with `unsupported_if(<present>, "<clause> is not
+  supported")?`. Naming every field is what turns a clause a future
+  `sqlparser-rs` adds into a compile error instead of a silently ignored one.
+- Call `reject_temporal(&temporal)?` on anything but SELECT.
+- Get the table name from `plain_table()` (a table reference with no join,
+  alias or modifier) or `table_name()` (a bare `ObjectName`); both validate
+  the name.
+- For a `WHERE _id = '<id>'` filter, reuse `parse_id_filter()`; for a literal
+  value, `literal_to_json()`.
+
+**Custom** (`insert.rs`, `erase.rs`): copy `erase.rs`'s shape. Drive the shared
+`scanner::Scanner` rather than writing a second tokenizer: it has keywords,
+bare and quoted identifiers, `table_identifier()` (which validates the name),
+string and number literals, and `expect_end()` for trailing input. Register
+the new module in `lib.rs` (`mod <stmt>;`, private).
 
 Unit tests go in the same file's `#[cfg(test)] mod tests`: one per accepted
 form, one per rejected clause.
@@ -50,17 +61,19 @@ needed, it is a design change: add a `docs/decisions.md` entry.
 
 ## 4. Dispatch it: `cairndb/src/sql.rs`
 
-Add a match arm in `execute()` above the `_ =>` fallback, calling the matching
-`cairndb-core` method (`db.update`, `db.delete`, `db.erase`, …; see
-`cairndb-core/src/db.rs`). Return a `QueryResult`: `.into()` from a
-`Document`, `QueryResult::default()` for statements that return nothing.
+Add a match arm in `execute()`, calling the matching `cairndb-core` method
+(`db.update`, `db.delete`, `db.erase`, …; see `cairndb-core/src/db.rs`). The
+match has no `_ =>` fallback on purpose: a new IR variant does not compile
+until it is dispatched. Return a `QueryResult`: `.into()` from a `Document`,
+`QueryResult::default()` for statements that return nothing.
 
 ## 5. Prove it end to end: `cairndb/tests/sql_<stmt>.rs`
 
 New file, one per statement, going through `Database::sql()` on
-`Database::open_in_memory()`. Copy `sql_insert.rs`. Cover the happy path, the
-effect on history/time travel where relevant, and each `Unsupported` rejection
-as seen from the facade.
+`Database::open_in_memory()`. Copy `sql_delete.rs`. Cover the happy path, the
+effect on history/time travel where relevant, each `Unsupported` rejection as
+seen from the facade, and, for a statement that writes, that a rejected
+statement changes nothing.
 
 ## Done when
 
