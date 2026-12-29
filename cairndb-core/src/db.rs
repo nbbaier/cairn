@@ -8,6 +8,7 @@ use crate::document::{Document, QueryResult};
 use crate::error::{Error, Result};
 use crate::{schema, storage};
 
+#[derive(Debug)]
 pub struct Database {
     conn: Mutex<rusqlite::Connection>,
     known_tables: Mutex<HashSet<String>>,
@@ -206,6 +207,12 @@ mod tests {
             .pragma_query_value(None, "journal_mode", |row| row.get(0))
             .unwrap();
         assert_eq!(mode, "wal");
+    }
+
+    #[test]
+    fn database_is_debug() {
+        let db = Database::open_in_memory().unwrap();
+        assert!(format!("{db:?}").starts_with("Database"));
     }
 
     #[test]

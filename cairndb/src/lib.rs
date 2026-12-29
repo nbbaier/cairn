@@ -8,6 +8,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
+#[derive(Debug)]
 pub struct Database {
     inner: cairndb_core::Database,
 }
