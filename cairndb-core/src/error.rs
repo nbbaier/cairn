@@ -1,3 +1,5 @@
+//! The storage engine's error type.
+
 /// All errors that can be returned by cairndb-core.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -35,6 +37,7 @@ pub enum Error {
     CorruptedData(String),
 }
 
+/// `Result` with the storage engine's [`Error`].
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(test)]

@@ -1,3 +1,5 @@
+//! The [`Database`] handle.
+
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Mutex;
@@ -8,9 +10,15 @@ use crate::document::{Document, QueryResult};
 use crate::error::{Error, Result};
 use crate::{schema, storage};
 
+/// A temporal document database backed by one SQLite connection.
+///
+/// `Database` is `Send + Sync`: share it between threads with an `Arc`.
+/// Every operation takes the connection's lock for its whole duration, so
+/// each call is atomic with respect to the others.
 #[derive(Debug)]
 pub struct Database {
     conn: Mutex<rusqlite::Connection>,
+    /// Tables whose physical schema this handle has already ensured.
     known_tables: Mutex<HashSet<String>>,
 }
 
@@ -34,6 +42,10 @@ impl Database {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Opens the database file at `path`, creating it if it does not exist.
+    ///
+    /// The file is put in WAL mode. Returns `Error::InvalidPath` if the
+    /// parent directory does not exist or the path is not valid UTF-8.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
 
@@ -56,6 +68,9 @@ impl Database {
         Ok(db)
     }
 
+    /// Creates a new, empty in-memory database.
+    ///
+    /// Its contents are gone when the `Database` is dropped.
     pub fn open_in_memory() -> Result<Self> {
         let conn = rusqlite::Connection::open_in_memory()?;
         let db = Self {

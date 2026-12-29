@@ -1,3 +1,5 @@
+//! [`Document`] and [`QueryResult`], the values every read and write returns.
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
