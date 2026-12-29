@@ -77,11 +77,24 @@ pub(crate) fn begin_write(conn: &Connection) -> Result<(i64, i64)> {
 /// The context row is cleared *inside* the transaction so a write costs one
 /// commit rather than two, and so the commit is the last thing that can fail:
 /// an error here always means the write did not happen.
+///
+/// If either step fails the transaction is rolled back before the error is
+/// returned. SQLite keeps a transaction open after some `COMMIT` failures
+/// (`SQLITE_BUSY`, a deferred constraint), and an open transaction would make
+/// every later [`begin_write`] fail with "cannot start a transaction within a
+/// transaction" while reads kept seeing the uncommitted rows.
 pub(crate) fn commit(conn: &Connection) -> Result<()> {
-    conn.prepare_cached("DELETE FROM _cairn_tx_context")?
-        .execute([])?;
-    conn.execute_batch("COMMIT")?;
-    Ok(())
+    let result = (|| -> Result<()> {
+        conn.prepare_cached("DELETE FROM _cairn_tx_context")?
+            .execute([])?;
+        conn.execute_batch("COMMIT")?;
+        Ok(())
+    })();
+    if result.is_err() {
+        // Ignore the outcome: SQLite may already have rolled back on its own.
+        let _ = conn.execute_batch("ROLLBACK");
+    }
+    result
 }
 
 /// Rolls back the current write transaction.
@@ -234,6 +247,39 @@ mod tests {
             0,
             "_cairn_tx_context should be empty after rollback"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // A failed COMMIT must not leave the connection inside a transaction
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn failed_commit_rolls_back_and_leaves_connection_usable() {
+        let conn = open_conn();
+        // A deferred foreign key is checked at COMMIT, which makes COMMIT fail
+        // while SQLite keeps the transaction open.
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE parent (id INTEGER PRIMARY KEY);
+             CREATE TABLE child (
+                 parent_id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED
+             );",
+        )
+        .unwrap();
+
+        begin_write(&conn).unwrap();
+        conn.execute("INSERT INTO child (parent_id) VALUES (42)", [])
+            .unwrap();
+        assert!(commit(&conn).is_err(), "COMMIT should fail the deferred FK");
+
+        assert!(conn.is_autocommit(), "transaction must not be left open");
+        assert_eq!(txn_count(&conn), 0, "failed write must not be recorded");
+        assert_eq!(ctx_count(&conn), 0, "context must be cleared");
+
+        // The next write goes through normally.
+        begin_write(&conn).unwrap();
+        commit(&conn).unwrap();
+        assert_eq!(txn_count(&conn), 1);
     }
 
     // ------------------------------------------------------------------
