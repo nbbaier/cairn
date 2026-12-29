@@ -31,22 +31,28 @@ use crate::{schema, versioning};
 /// statement, so the existence check has to agree with them.
 fn table_exists(conn: &Connection, table_name: &str) -> Result<bool> {
     let physical = format!("_{table_name}_current");
-    let count: i64 = conn.query_row(
+    let mut stmt = conn.prepare_cached(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1 COLLATE NOCASE",
-        rusqlite::params![physical],
-        |row| row.get(0),
     )?;
+    let count: i64 = stmt.query_row(rusqlite::params![physical], |row| row.get(0))?;
     Ok(count > 0)
 }
 
 /// Returns `true` if a document with `id` exists in `_T_current`.
 fn doc_exists(conn: &Connection, table_name: &str, id: &str) -> Result<bool> {
-    let count: i64 = conn.query_row(
-        &format!("SELECT COUNT(*) FROM _{table_name}_current WHERE _id = ?1"),
-        rusqlite::params![id],
-        |row| row.get(0),
-    )?;
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT COUNT(*) FROM _{table_name}_current WHERE _id = ?1"
+    ))?;
+    let count: i64 = stmt.query_row(rusqlite::params![id], |row| row.get(0))?;
     Ok(count > 0)
+}
+
+/// Executes a DML statement through the connection's prepared-statement cache.
+///
+/// Every statement in this module has a fixed text per table, so preparing it
+/// once and reusing it skips SQL compilation on all later calls.
+fn execute_cached(conn: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<usize> {
+    Ok(conn.prepare_cached(sql)?.execute(params)?)
 }
 
 /// A `_T_current` row as selected by [`CURRENT_COLUMNS`].
@@ -118,7 +124,7 @@ fn read_current_rows(
     sql: &str,
     params: impl rusqlite::Params,
 ) -> Result<Vec<Document>> {
-    let mut stmt = conn.prepare(sql)?;
+    let mut stmt = conn.prepare_cached(sql)?;
     let rows = stmt
         .query_map(params, current_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -134,7 +140,7 @@ fn read_history_rows(
     sql: &str,
     params: impl rusqlite::Params,
 ) -> Result<Vec<Document>> {
-    let mut stmt = conn.prepare(sql)?;
+    let mut stmt = conn.prepare_cached(sql)?;
     let rows = stmt
         .query_map(params, history_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -147,13 +153,11 @@ fn read_history_rows(
 ///
 /// Returns `Error::DocumentNotFound` if no row is found.
 fn read_current_doc(conn: &Connection, table_name: &str, id: &str) -> Result<Document> {
-    let result = conn.query_row(
-        &format!("SELECT {CURRENT_COLUMNS} FROM _{table_name}_current WHERE _id = ?1"),
-        rusqlite::params![id],
-        current_row,
-    );
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {CURRENT_COLUMNS} FROM _{table_name}_current WHERE _id = ?1"
+    ))?;
 
-    match result {
+    match stmt.query_row(rusqlite::params![id], current_row) {
         Ok(row) => materialize_current(table_name, row),
         Err(rusqlite::Error::QueryReturnedNoRows) => Err(Error::DocumentNotFound(id.to_string())),
         Err(e) => Err(Error::Sqlite(e)),
@@ -197,14 +201,14 @@ pub(crate) fn insert(
     let data_json = serde_json::to_string(&Value::Object(map.clone()));
 
     let execute_result = data_json.map_err(Error::Json).and_then(|json_str| {
-        conn.execute(
+        execute_cached(
+            conn,
             &format!(
                 "INSERT INTO _{table}_current (_id, _data, _valid_from, _txn_id) \
                  VALUES (?1, jsonb(?2), ?3, ?4)"
             ),
             rusqlite::params![id, json_str, ts, txn_id],
         )
-        .map_err(Error::Sqlite)
     });
 
     match execute_result {
@@ -247,16 +251,15 @@ pub(crate) fn update(conn: &Connection, table: &str, id: &str, patch: Value) -> 
     let patch_json = serde_json::to_string(&Value::Object(patch_map))?;
     let (txn_id, ts) = versioning::begin_write(conn)?;
 
-    let execute_result = conn
-        .execute(
-            &format!(
-                "UPDATE _{table}_current \
-                 SET _data = json_patch(_data, jsonb(?1)), _valid_from = ?2, _txn_id = ?3 \
-                 WHERE _id = ?4"
-            ),
-            rusqlite::params![patch_json, ts, txn_id, id],
-        )
-        .map_err(Error::Sqlite);
+    let execute_result = execute_cached(
+        conn,
+        &format!(
+            "UPDATE _{table}_current \
+             SET _data = json_patch(_data, jsonb(?1)), _valid_from = ?2, _txn_id = ?3 \
+             WHERE _id = ?4"
+        ),
+        rusqlite::params![patch_json, ts, txn_id, id],
+    );
 
     match execute_result {
         Ok(_) => {
@@ -287,12 +290,11 @@ pub(crate) fn delete(conn: &Connection, table: &str, id: &str) -> Result<()> {
 
     let (_, _) = versioning::begin_write(conn)?;
 
-    let execute_result = conn
-        .execute(
-            &format!("DELETE FROM _{table}_current WHERE _id = ?1"),
-            rusqlite::params![id],
-        )
-        .map_err(Error::Sqlite);
+    let execute_result = execute_cached(
+        conn,
+        &format!("DELETE FROM _{table}_current WHERE _id = ?1"),
+        rusqlite::params![id],
+    );
 
     match execute_result {
         Ok(_) => {
@@ -323,17 +325,20 @@ pub(crate) fn erase(conn: &Connection, table: &str, id: &str) -> Result<()> {
 
     let execute_result: Result<()> = (|| {
         // Delete from current (BEFORE DELETE trigger fires if doc exists, adds to history)
-        conn.execute(
+        execute_cached(
+            conn,
             &format!("DELETE FROM _{table}_current WHERE _id = ?1"),
             rusqlite::params![id],
         )?;
         // Delete ALL history entries for this id (including what trigger may have just added)
-        conn.execute(
+        execute_cached(
+            conn,
             &format!("DELETE FROM _{table}_history WHERE _id = ?1"),
             rusqlite::params![id],
         )?;
         // Log the erasure (even if doc didn't exist — idempotent per GDPR semantics)
-        conn.execute(
+        execute_cached(
+            conn,
             "INSERT INTO _erasure_log (table_name, doc_id, erased_at) VALUES (?1, ?2, ?3)",
             rusqlite::params![table, id, ts],
         )?;

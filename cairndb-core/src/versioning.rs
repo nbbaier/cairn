@@ -49,16 +49,13 @@ pub(crate) fn begin_write(conn: &Connection) -> Result<(i64, i64)> {
     let ts = now_epoch_ms()?;
     conn.execute_batch("BEGIN")?;
     let result = (|| -> Result<(i64, i64)> {
-        conn.execute("DELETE FROM _cairn_tx_context", [])?;
-        conn.execute(
-            "INSERT INTO _transactions (timestamp) VALUES (?1)",
-            rusqlite::params![ts],
-        )?;
+        conn.prepare_cached("DELETE FROM _cairn_tx_context")?
+            .execute([])?;
+        conn.prepare_cached("INSERT INTO _transactions (timestamp) VALUES (?1)")?
+            .execute(rusqlite::params![ts])?;
         let txn_id = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO _cairn_tx_context (txn_id, timestamp) VALUES (?1, ?2)",
-            rusqlite::params![txn_id, ts],
-        )?;
+        conn.prepare_cached("INSERT INTO _cairn_tx_context (txn_id, timestamp) VALUES (?1, ?2)")?
+            .execute(rusqlite::params![txn_id, ts])?;
         Ok((txn_id, ts))
     })();
     match result {
@@ -78,7 +75,8 @@ pub(crate) fn begin_write(conn: &Connection) -> Result<(i64, i64)> {
 ///    no triggers need it.
 pub(crate) fn commit(conn: &Connection) -> Result<()> {
     conn.execute_batch("COMMIT")?;
-    conn.execute("DELETE FROM _cairn_tx_context", [])?;
+    conn.prepare_cached("DELETE FROM _cairn_tx_context")?
+        .execute([])?;
     Ok(())
 }
 
