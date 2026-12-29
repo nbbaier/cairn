@@ -142,7 +142,7 @@ CREATE INDEX IF NOT EXISTS _{name}_history_idx
 /// SQLite restricts triggers on `main`-schema tables from referencing objects
 /// in the `temp` schema, so the transaction context must live in `main`.
 /// The versioning module manages its lifecycle: rows are inserted before each
-/// write operation and deleted after commit/rollback. Because `Database` uses
+/// write operation and removed again by the commit or rollback. Because `Database` uses
 /// a single `Mutex<Connection>`, only one writer is active at a time, so a
 /// regular single-row table is safe and correct.
 const SYSTEM_TABLES_SQL: &str = r#"

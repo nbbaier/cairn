@@ -67,16 +67,20 @@ pub(crate) fn begin_write(conn: &Connection) -> Result<(i64, i64)> {
     }
 }
 
-/// Commits the current write transaction and clears the transaction context.
+/// Clears the transaction context and commits the current write transaction.
 ///
 /// Sequence:
-/// 1. `COMMIT` — persists all DML performed since [`begin_write`].
-/// 2. `DELETE FROM _cairn_tx_context` — removes the context row now that
-///    no triggers need it.
+/// 1. `DELETE FROM _cairn_tx_context` — removes the context row now that
+///    no more triggers need it.
+/// 2. `COMMIT` — persists all DML performed since [`begin_write`].
+///
+/// The context row is cleared *inside* the transaction so a write costs one
+/// commit rather than two, and so the commit is the last thing that can fail:
+/// an error here always means the write did not happen.
 pub(crate) fn commit(conn: &Connection) -> Result<()> {
-    conn.execute_batch("COMMIT")?;
     conn.prepare_cached("DELETE FROM _cairn_tx_context")?
         .execute([])?;
+    conn.execute_batch("COMMIT")?;
     Ok(())
 }
 
