@@ -25,10 +25,14 @@ use crate::{schema, versioning};
 // ---------------------------------------------------------------------------
 
 /// Returns `true` if the physical current table for `table_name` exists in the DB.
+///
+/// The lookup is case-insensitive because SQLite identifiers are: `Events`
+/// and `events` resolve to the same physical table for every DDL and DML
+/// statement, so the existence check has to agree with them.
 fn table_exists(conn: &Connection, table_name: &str) -> Result<bool> {
     let physical = format!("_{table_name}_current");
     let count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1 COLLATE NOCASE",
         rusqlite::params![physical],
         |row| row.get(0),
     )?;
@@ -1771,6 +1775,32 @@ mod tests {
             .collect();
         assert!(values.contains(&"v0"), "should include original v0");
         assert!(values.contains(&"v1"), "should include updated v1");
+    }
+
+    // ------------------------------------------------------------------
+    // Table-name case — SQLite identifiers are case-insensitive
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn table_names_resolve_case_insensitively_for_reads_and_writes() {
+        let (conn, mut cache) = open_conn();
+        let first = insert(&conn, &mut cache, "Events", json!({"n": 1})).unwrap();
+        // A differently-cased name writes to the same physical table...
+        let second = insert(&conn, &mut cache, "events", json!({"n": 2})).unwrap();
+
+        // ...so every read and mutation path must find it too.
+        assert_eq!(query(&conn, "events").unwrap().len(), 2);
+        assert_eq!(query(&conn, "EVENTS").unwrap().len(), 2);
+        assert_eq!(get(&conn, "events", first.id()).unwrap().id(), first.id());
+        update(&conn, "EVENTS", second.id(), json!({"n": 3})).unwrap();
+        delete(&conn, "eVeNtS", first.id()).unwrap();
+        assert_eq!(query_all(&conn, "events").unwrap().len(), 3);
+        assert_eq!(
+            query_at(&conn, "events", "2999-01-01T00:00:00.000Z")
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     // ------------------------------------------------------------------
