@@ -7,8 +7,7 @@
 //! Write operations follow the pattern:
 //! ```text
 //! schema::ensure_table / validate_table_name
-//! versioning::begin_write  →  DML  →  versioning::commit
-//! (on DML error: versioning::rollback)
+//! versioning::write(conn, |txn_id, ts| { DML })   // commit on Ok, rollback on Err
 //! ```
 
 use std::collections::HashSet;
@@ -197,28 +196,19 @@ pub(crate) fn insert(
 
     let id = uuid::Uuid::now_v7().hyphenated().to_string();
 
-    // Begin write transaction
-    let (txn_id, ts) = versioning::begin_write(conn)?;
+    let (txn_id, ts) = versioning::write(conn, |txn_id, ts| {
+        execute_cached(
+            conn,
+            &format!(
+                "INSERT INTO _{table}_current (_id, _data, _valid_from, _txn_id) \
+                 VALUES (?1, jsonb(?2), ?3, ?4)"
+            ),
+            rusqlite::params![id, data_json, ts, txn_id],
+        )?;
+        Ok((txn_id, ts))
+    })?;
 
-    let execute_result = execute_cached(
-        conn,
-        &format!(
-            "INSERT INTO _{table}_current (_id, _data, _valid_from, _txn_id) \
-             VALUES (?1, jsonb(?2), ?3, ?4)"
-        ),
-        rusqlite::params![id, data_json, ts, txn_id],
-    );
-
-    match execute_result {
-        Ok(_) => {
-            versioning::commit(conn)?;
-            Ok(Document::new(id, map, ts, txn_id))
-        }
-        Err(e) => {
-            let _ = versioning::rollback(conn);
-            Err(e)
-        }
-    }
+    Ok(Document::new(id, map, ts, txn_id))
 }
 
 /// Updates an existing document in `table` using JSON Merge Patch (RFC 7396).
@@ -246,29 +236,21 @@ pub(crate) fn update(conn: &Connection, table: &str, id: &str, patch: Value) -> 
         return Err(Error::DocumentNotFound(id.to_string()));
     }
 
-    let patch_json = serde_json::to_string(&Value::Object(patch_map))?;
-    let (txn_id, ts) = versioning::begin_write(conn)?;
+    let patch_json = serde_json::to_string(&patch_map)?;
 
-    let execute_result = execute_cached(
-        conn,
-        &format!(
-            "UPDATE _{table}_current \
-             SET _data = json_patch(_data, jsonb(?1)), _valid_from = ?2, _txn_id = ?3 \
-             WHERE _id = ?4"
-        ),
-        rusqlite::params![patch_json, ts, txn_id, id],
-    );
+    versioning::write(conn, |txn_id, ts| {
+        execute_cached(
+            conn,
+            &format!(
+                "UPDATE _{table}_current \
+                 SET _data = json_patch(_data, jsonb(?1)), _valid_from = ?2, _txn_id = ?3 \
+                 WHERE _id = ?4"
+            ),
+            rusqlite::params![patch_json, ts, txn_id, id],
+        )
+    })?;
 
-    match execute_result {
-        Ok(_) => {
-            versioning::commit(conn)?;
-            read_current_doc(conn, table, id)
-        }
-        Err(e) => {
-            let _ = versioning::rollback(conn);
-            Err(e)
-        }
-    }
+    read_current_doc(conn, table, id)
 }
 
 /// Deletes a document from `_T_current`.
@@ -286,24 +268,15 @@ pub(crate) fn delete(conn: &Connection, table: &str, id: &str) -> Result<()> {
         return Err(Error::DocumentNotFound(id.to_string()));
     }
 
-    let (_, _) = versioning::begin_write(conn)?;
+    versioning::write(conn, |_, _| {
+        execute_cached(
+            conn,
+            &format!("DELETE FROM _{table}_current WHERE _id = ?1"),
+            rusqlite::params![id],
+        )
+    })?;
 
-    let execute_result = execute_cached(
-        conn,
-        &format!("DELETE FROM _{table}_current WHERE _id = ?1"),
-        rusqlite::params![id],
-    );
-
-    match execute_result {
-        Ok(_) => {
-            versioning::commit(conn)?;
-            Ok(())
-        }
-        Err(e) => {
-            let _ = versioning::rollback(conn);
-            Err(e)
-        }
-    }
+    Ok(())
 }
 
 /// Permanently erases a document from both current state and history.
@@ -319,9 +292,7 @@ pub(crate) fn erase(conn: &Connection, table: &str, id: &str) -> Result<()> {
         return Ok(());
     }
 
-    let (_, ts) = versioning::begin_write(conn)?;
-
-    let execute_result: Result<()> = (|| {
+    versioning::write(conn, |_, ts| {
         // Delete from current (BEFORE DELETE trigger fires if doc exists, adds to history)
         execute_cached(
             conn,
@@ -341,18 +312,7 @@ pub(crate) fn erase(conn: &Connection, table: &str, id: &str) -> Result<()> {
             rusqlite::params![table, id, ts],
         )?;
         Ok(())
-    })();
-
-    match execute_result {
-        Ok(()) => {
-            versioning::commit(conn)?;
-            Ok(())
-        }
-        Err(e) => {
-            let _ = versioning::rollback(conn);
-            Err(e)
-        }
-    }
+    })
 }
 
 /// Returns a single document from `_T_current` by `id`.

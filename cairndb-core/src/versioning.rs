@@ -6,12 +6,13 @@
 //!
 //! ## Protocol
 //!
-//! Every write operation follows this sequence:
+//! Every write operation runs its DML through [`write`], which owns the
+//! transaction boundaries:
 //!
 //! ```text
-//! let (txn_id, ts) = versioning::begin_write(&conn)?;
-//! // ... perform DML (INSERT/UPDATE/DELETE on user tables) ...
-//! versioning::commit(&conn)?;          // or versioning::rollback(&conn)?;
+//! versioning::write(&conn, |txn_id, ts| {
+//!     // ... perform DML (INSERT/UPDATE/DELETE on user tables) ...
+//! })?;                // commits on Ok, rolls back on Err
 //! ```
 //!
 //! ## Why `_cairn_tx_context` is a regular table
@@ -33,6 +34,27 @@ use crate::error::{Error, Result};
 // Public(crate) API
 // ---------------------------------------------------------------------------
 
+/// Runs `body` inside a write transaction.
+///
+/// `body` receives the new transaction's `(txn_id, timestamp_ms)`. If it
+/// returns `Ok` the transaction is committed and the value passed through; if
+/// it returns `Err` the transaction is rolled back and the error returned
+/// unchanged. Either way the connection is back in autocommit mode afterwards.
+pub(crate) fn write<T>(conn: &Connection, body: impl FnOnce(i64, i64) -> Result<T>) -> Result<T> {
+    let (txn_id, ts) = begin_write(conn)?;
+    match body(txn_id, ts) {
+        Ok(value) => {
+            commit(conn)?;
+            Ok(value)
+        }
+        Err(e) => {
+            // The body's error is the one worth reporting.
+            let _ = rollback(conn);
+            Err(e)
+        }
+    }
+}
+
 /// Starts a write transaction and records transaction metadata.
 ///
 /// Sequence:
@@ -47,7 +69,7 @@ use crate::error::{Error, Result};
 /// Returns `(txn_id, timestamp_ms)` where `txn_id` is the AUTOINCREMENT value
 /// from `_transactions` and `timestamp_ms` is the current wall-clock time in
 /// epoch milliseconds.
-pub(crate) fn begin_write(conn: &Connection) -> Result<(i64, i64)> {
+fn begin_write(conn: &Connection) -> Result<(i64, i64)> {
     let ts = now_epoch_ms()?;
     // No write is ever legitimately in flight here: `Database` serialises
     // access and every write commits or rolls back before returning. An open
@@ -93,7 +115,7 @@ pub(crate) fn begin_write(conn: &Connection) -> Result<(i64, i64)> {
 /// (`SQLITE_BUSY`, a deferred constraint), and an open transaction would make
 /// every later [`begin_write`] fail with "cannot start a transaction within a
 /// transaction" while reads kept seeing the uncommitted rows.
-pub(crate) fn commit(conn: &Connection) -> Result<()> {
+fn commit(conn: &Connection) -> Result<()> {
     let result = (|| -> Result<()> {
         conn.prepare_cached("DELETE FROM _cairn_tx_context")?
             .execute([])?;
@@ -113,7 +135,7 @@ pub(crate) fn commit(conn: &Connection) -> Result<()> {
 /// `INSERT INTO _transactions` and `INSERT INTO _cairn_tx_context` rows, so
 /// no manual cleanup of `_cairn_tx_context` is required — it will be empty
 /// after the rollback completes (restored to the pre-`BEGIN` state).
-pub(crate) fn rollback(conn: &Connection) -> Result<()> {
+fn rollback(conn: &Connection) -> Result<()> {
     conn.execute_batch("ROLLBACK")?;
     Ok(())
 }
@@ -290,6 +312,39 @@ mod tests {
         begin_write(&conn).unwrap();
         commit(&conn).unwrap();
         assert_eq!(txn_count(&conn), 1);
+    }
+
+    // ------------------------------------------------------------------
+    // write(): commit on Ok, rollback on Err
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn write_commits_on_ok_and_passes_the_value_through() {
+        let conn = open_conn();
+        let (txn_id, ts) = write(&conn, |txn_id, ts| Ok((txn_id, ts))).unwrap();
+
+        assert!(conn.is_autocommit());
+        assert_eq!(ctx_count(&conn), 0);
+        let stored: (i64, i64) = conn
+            .query_row("SELECT txn_id, timestamp FROM _transactions", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(stored, (txn_id, ts));
+    }
+
+    #[test]
+    fn write_rolls_back_on_err_and_returns_the_body_error() {
+        let conn = open_conn();
+        let err = write(&conn, |_, _| -> Result<()> {
+            Err(Error::DocumentNotFound("x".to_string()))
+        })
+        .unwrap_err();
+
+        assert!(matches!(err, Error::DocumentNotFound(id) if id == "x"));
+        assert!(conn.is_autocommit());
+        assert_eq!(txn_count(&conn), 0);
+        assert_eq!(ctx_count(&conn), 0);
     }
 
     // ------------------------------------------------------------------
