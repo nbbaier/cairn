@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 /// Contains the document's unique ID, its JSON data payload, the transaction ID
 /// that created/last-modified it, and the epoch-millisecond timestamp of that
 /// transaction.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Document {
     id: String,
     data: Map<String, Value>,
@@ -139,7 +139,7 @@ fn civil_from_days(z: i64) -> (i32, u32, u32) {
 // ---------------------------------------------------------------------------
 
 /// A collection of [`Document`]s returned from a database query.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QueryResult {
     documents: Vec<Document>,
 }
@@ -393,6 +393,31 @@ mod tests {
         let v = qr.into_documents();
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].id(), "d1");
+    }
+
+    #[test]
+    fn documents_and_results_compare_by_value() {
+        let a = make_doc("id", json!({"x": 1}), 5, 2);
+        assert_eq!(a, a.clone());
+        assert_ne!(a, make_doc("id", json!({"x": 2}), 5, 2));
+        assert_ne!(a, make_doc("id", json!({"x": 1}), 6, 2));
+        assert_ne!(a, make_doc("id", json!({"x": 1}), 5, 3));
+
+        let history = Document::new_history(
+            "id".to_string(),
+            a.data().clone(),
+            5,
+            2,
+            "UPDATE".to_string(),
+            9,
+        );
+        assert_ne!(a, history, "a historical version is not its current twin");
+
+        assert_eq!(
+            QueryResult::new(vec![a.clone()]),
+            QueryResult::from(a.clone())
+        );
+        assert_ne!(QueryResult::new(vec![a]), QueryResult::default());
     }
 
     #[test]
