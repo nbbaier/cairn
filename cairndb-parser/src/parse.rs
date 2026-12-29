@@ -71,6 +71,37 @@ mod tests {
     }
 
     #[test]
+    fn parse_update() {
+        let stmt = parse("UPDATE events SET status = 'done' WHERE _id = 'abc'").unwrap();
+        let mut data = serde_json::Map::new();
+        data.insert("status".to_string(), serde_json::json!("done"));
+        assert_eq!(
+            stmt,
+            Statement::Update {
+                table: "events".to_string(),
+                data,
+                filter: crate::ir::Filter::ById("abc".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_update_with_for_system_time_is_rejected() {
+        let err = parse("UPDATE t SET a = 1 WHERE _id = 'x' FOR SYSTEM_TIME ALL").unwrap_err();
+        assert!(matches!(err, crate::error::Error::Parse(_)));
+        assert!(err.to_string().contains("only valid on SELECT"));
+    }
+
+    #[test]
+    fn parse_update_string_value_containing_temporal_keywords_is_data() {
+        let stmt = parse("UPDATE t SET note = 'FOR SYSTEM_TIME ALL' WHERE _id = 'x'").unwrap();
+        let Statement::Update { data, .. } = stmt else {
+            panic!("expected Update");
+        };
+        assert_eq!(data["note"], serde_json::json!("FOR SYSTEM_TIME ALL"));
+    }
+
+    #[test]
     fn parse_insert_routes_to_custom_parser() {
         let stmt = parse("INSERT INTO events (name) VALUES ('x')").unwrap();
         let mut data = serde_json::Map::new();

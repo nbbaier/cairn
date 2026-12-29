@@ -1,3 +1,4 @@
+use serde_json::{Map, Number, Value};
 use sqlparser::ast;
 use sqlparser::ast::helpers::stmt_create_table::CreateTableBuilder;
 use sqlparser::dialect::SQLiteDialect;
@@ -21,26 +22,46 @@ pub(crate) fn parse_standard(sql: &str, temporal: Option<TemporalClause>) -> Res
     };
     match stmt {
         ast::Statement::CreateTable(ct) => {
-            if temporal.is_some() {
-                return Err(Error::Parse(
-                    "FOR SYSTEM_TIME is only valid on SELECT".to_string(),
-                ));
-            }
+            reject_temporal(&temporal)?;
             parse_create_table(ct)
         }
         ast::Statement::Query(query) => parse_select(query, temporal),
-        _ => {
-            if temporal.is_some() {
-                return Err(Error::Parse(
-                    "FOR SYSTEM_TIME is only valid on SELECT".to_string(),
-                ));
+        ast::Statement::Update {
+            table,
+            assignments,
+            from,
+            selection,
+            returning,
+            or,
+        } => {
+            reject_temporal(&temporal)?;
+            unsupported_if(from.is_some(), "UPDATE ... FROM is not supported")?;
+            unsupported_if(returning.is_some(), "RETURNING is not supported")?;
+            if let Some(conflict) = or {
+                return Err(Error::Unsupported(format!(
+                    "UPDATE {conflict} is not supported"
+                )));
             }
+            parse_update(&table, assignments, selection.as_ref())
+        }
+        _ => {
+            reject_temporal(&temporal)?;
             Err(Error::Unsupported(format!(
                 "statement type not yet supported: {}",
                 stmt
             )))
         }
     }
+}
+
+/// `FOR SYSTEM_TIME` only makes sense on a read.
+fn reject_temporal(temporal: &Option<TemporalClause>) -> Result<()> {
+    if temporal.is_some() {
+        return Err(Error::Parse(
+            "FOR SYSTEM_TIME is only valid on SELECT".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn parse_create_table(ct: ast::CreateTable) -> Result<Statement> {
@@ -279,6 +300,111 @@ fn parse_select(query: Box<ast::Query>, temporal: Option<TemporalClause>) -> Res
     })
 }
 
+/// `UPDATE <table> SET <column> = <literal>, ... WHERE _id = '<id>'`.
+///
+/// The assignments become a JSON Merge Patch (RFC 7396), the same thing
+/// `Database::update` takes: columns not mentioned are left alone and
+/// `SET x = NULL` removes `x`.
+fn parse_update(
+    table: &ast::TableWithJoins,
+    assignments: Vec<ast::Assignment>,
+    selection: Option<&ast::Expr>,
+) -> Result<Statement> {
+    let table = plain_table(table)?;
+
+    let Some(selection) = selection else {
+        return Err(Error::Unsupported(
+            "UPDATE requires WHERE _id = '<id>'".to_string(),
+        ));
+    };
+    let filter = parse_id_filter(selection)?;
+
+    let mut data = Map::new();
+    for ast::Assignment { target, value } in assignments {
+        let ast::AssignmentTarget::ColumnName(name) = target else {
+            return Err(Error::Unsupported(
+                "tuple assignments in SET are not supported".to_string(),
+            ));
+        };
+        let [part] = name.0.as_slice() else {
+            return Err(Error::Unsupported(
+                "qualified column names in SET are not supported".to_string(),
+            ));
+        };
+        let column = part
+            .as_ident()
+            .ok_or_else(|| Error::Parse("expected a column name in SET".to_string()))?
+            .value
+            .clone();
+        if column == "_id" {
+            return Err(Error::Unsupported(
+                "_id is immutable and cannot be SET".to_string(),
+            ));
+        }
+        let value = literal_to_json(&value).map_err(|e| match e {
+            Error::Unsupported(detail) => {
+                Error::Unsupported(format!("SET {column} = {value}: {detail}"))
+            }
+            other => other,
+        })?;
+        // No silent data loss: a repeated column would overwrite the first value.
+        if data.insert(column.clone(), value).is_some() {
+            return Err(Error::Parse(format!("duplicate column '{column}'")));
+        }
+    }
+
+    Ok(Statement::Update {
+        table,
+        data,
+        filter,
+    })
+}
+
+/// Converts a literal SQL expression (as produced by sqlparser-rs) to a JSON
+/// value: single-quoted string, integer, float, boolean, NULL, and unary
+/// minus on numbers. Anything else (identifiers, arithmetic, functions,
+/// subqueries) is `Unsupported`.
+fn literal_to_json(expr: &ast::Expr) -> Result<Value> {
+    let unsupported = || Error::Unsupported("only literal values are supported".to_string());
+
+    match expr {
+        ast::Expr::Value(literal) => match &literal.value {
+            ast::Value::SingleQuotedString(s) => Ok(Value::String(s.clone())),
+            ast::Value::Number(text, _) => number_to_json(text),
+            ast::Value::Boolean(b) => Ok(Value::Bool(*b)),
+            ast::Value::Null => Ok(Value::Null),
+            _ => Err(unsupported()),
+        },
+        ast::Expr::UnaryOp {
+            op: ast::UnaryOperator::Minus,
+            expr: operand,
+        } => match operand.as_ref() {
+            ast::Expr::Value(literal) => match &literal.value {
+                ast::Value::Number(text, _) => number_to_json(&format!("-{text}")),
+                _ => Err(unsupported()),
+            },
+            _ => Err(unsupported()),
+        },
+        _ => Err(unsupported()),
+    }
+}
+
+/// Parses numeric literal text: exact `i64`/`u64` when it is an integer that
+/// fits, otherwise a finite `f64`.
+fn number_to_json(text: &str) -> Result<Value> {
+    if let Ok(i) = text.parse::<i64>() {
+        return Ok(Value::Number(i.into()));
+    }
+    if let Ok(u) = text.parse::<u64>() {
+        return Ok(Value::Number(u.into()));
+    }
+    text.parse::<f64>()
+        .ok()
+        .and_then(Number::from_f64)
+        .map(Value::Number)
+        .ok_or_else(|| Error::Parse(format!("invalid number literal '{text}'")))
+}
+
 /// `Err(Unsupported(message))` if the construct `message` names is present.
 fn unsupported_if(present: bool, message: &str) -> Result<()> {
     if present {
@@ -379,6 +505,7 @@ fn parse_id_filter(expr: &ast::Expr) -> Result<Filter> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn create_table_basic() {
@@ -762,6 +889,169 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, Error::Unsupported(_)));
         assert!(err.to_string().contains("FOR SYSTEM_TIME"));
+    }
+
+    // ------------------------------------------------------------------
+    // UPDATE
+    // ------------------------------------------------------------------
+
+    fn update_parts(sql: &str) -> (String, Map<String, Value>, Filter) {
+        match parse_standard(sql, None).unwrap() {
+            Statement::Update {
+                table,
+                data,
+                filter,
+            } => (table, data, filter),
+            other => panic!("expected Update, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn update_single_assignment() {
+        let (table, data, filter) =
+            update_parts("UPDATE events SET status = 'done' WHERE _id = 'abc'");
+        assert_eq!(table, "events");
+        assert_eq!(Value::Object(data), json!({"status": "done"}));
+        assert_eq!(filter, Filter::ById("abc".to_string()));
+    }
+
+    #[test]
+    fn update_multiple_assignments_with_mixed_types_keep_order() {
+        let (_, data, _) = update_parts(
+            "UPDATE t SET a = 1, b = 'x', c = true, d = 1.5, e = -2, f = -0.25, g = FALSE \
+             WHERE _id = 'x'",
+        );
+        let keys: Vec<&String> = data.keys().collect();
+        assert_eq!(keys, ["a", "b", "c", "d", "e", "f", "g"]);
+        assert_eq!(
+            Value::Object(data.clone()),
+            json!({"a": 1, "b": "x", "c": true, "d": 1.5, "e": -2, "f": -0.25, "g": false})
+        );
+        assert!(data["a"].is_i64());
+        assert!(data["d"].is_f64());
+        assert!(data["e"].is_i64());
+    }
+
+    #[test]
+    fn update_set_null_reaches_the_patch_as_json_null() {
+        let (_, data, _) = update_parts("UPDATE t SET x = NULL WHERE _id = 'x'");
+        assert_eq!(data.get("x"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn update_integer_literals_stay_exact_at_the_range_edges() {
+        let (_, data, _) = update_parts(
+            "UPDATE t SET lo = -9223372036854775808, hi = 18446744073709551615 WHERE _id = 'x'",
+        );
+        assert_eq!(data["lo"], json!(i64::MIN));
+        assert_eq!(data["hi"], json!(u64::MAX));
+    }
+
+    #[test]
+    fn update_quoted_column_and_escaped_string() {
+        let (_, data, _) =
+            update_parts(r#"UPDATE "events" SET "my key" = 'it''s' WHERE _id = 'x'"#);
+        assert_eq!(data["my key"], json!("it's"));
+    }
+
+    #[test]
+    fn update_case_insensitive_keywords_and_semicolon() {
+        let (table, data, filter) = update_parts("update t set a = 1 where _id = 'x';");
+        assert_eq!(table, "t");
+        assert_eq!(data["a"], json!(1));
+        assert_eq!(filter, Filter::ById("x".to_string()));
+    }
+
+    #[test]
+    fn update_unsupported_forms_rejected_by_name() {
+        for (sql, construct) in [
+            ("UPDATE t SET a = 1", "UPDATE requires WHERE _id"),
+            ("UPDATE t SET a = 1 WHERE x = 1", "arbitrary WHERE"),
+            ("UPDATE t SET _id = 'z' WHERE _id = 'x'", "_id is immutable"),
+            (
+                "UPDATE t SET a = b + 1 WHERE _id = 'x'",
+                "only literal values",
+            ),
+            ("UPDATE t SET a = b WHERE _id = 'x'", "only literal values"),
+            ("UPDATE t SET a = +1 WHERE _id = 'x'", "only literal values"),
+            (
+                "UPDATE t SET a = -'x' WHERE _id = 'x'",
+                "only literal values",
+            ),
+            (
+                "UPDATE t SET a = lower('X') WHERE _id = 'x'",
+                "only literal values",
+            ),
+            (
+                "UPDATE t SET a = 1 WHERE _id = 'x' RETURNING *",
+                "RETURNING",
+            ),
+            (
+                "UPDATE t SET a = 1 FROM u WHERE _id = 'x'",
+                "UPDATE ... FROM",
+            ),
+            ("UPDATE OR IGNORE t SET a = 1 WHERE _id = 'x'", "OR IGNORE"),
+            (
+                "UPDATE t SET (a, b) = (1, 2) WHERE _id = 'x'",
+                "tuple assignments",
+            ),
+            (
+                "UPDATE t SET t.a = 1 WHERE _id = 'x'",
+                "qualified column names",
+            ),
+            ("UPDATE t AS x SET a = 1 WHERE _id = 'x'", "aliases"),
+            (
+                "UPDATE s.t SET a = 1 WHERE _id = 'x'",
+                "qualified table names",
+            ),
+            (
+                "UPDATE t JOIN u ON 1 = 1 SET a = 1 WHERE _id = 'x'",
+                "joins",
+            ),
+        ] {
+            let err = parse_standard(sql, None).unwrap_err();
+            assert!(matches!(err, Error::Unsupported(_)), "{sql}: {err}");
+            assert!(err.to_string().contains(construct), "{sql}: {err}");
+        }
+    }
+
+    #[test]
+    fn update_rejected_value_names_the_assignment() {
+        let err =
+            parse_standard("UPDATE t SET total = price * 2 WHERE _id = 'x'", None).unwrap_err();
+        assert!(
+            err.to_string().contains("SET total = price * 2"),
+            "error was: {err}"
+        );
+    }
+
+    #[test]
+    fn update_duplicate_column_is_a_parse_error() {
+        let err = parse_standard("UPDATE t SET a = 1, a = 2 WHERE _id = 'x'", None).unwrap_err();
+        assert!(matches!(err, Error::Parse(_)));
+        assert!(
+            err.to_string().contains("duplicate column 'a'"),
+            "error was: {err}"
+        );
+    }
+
+    #[test]
+    fn update_invalid_table_name_is_a_parse_error() {
+        let err =
+            parse_standard(r#"UPDATE "bad name" SET a = 1 WHERE _id = 'x'"#, None).unwrap_err();
+        assert!(matches!(err, Error::Parse(_)));
+        assert!(err.to_string().contains("invalid table name"));
+    }
+
+    #[test]
+    fn update_with_temporal_clause_rejected() {
+        let err = parse_standard(
+            "UPDATE t SET a = 1 WHERE _id = 'x'",
+            Some(TemporalClause::All),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Parse(_)));
+        assert!(err.to_string().contains("only valid on SELECT"));
     }
 
     #[test]
