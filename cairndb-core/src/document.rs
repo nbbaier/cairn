@@ -20,7 +20,6 @@ pub struct Document {
 
 impl Document {
     /// Creates a new `Document`.  For internal use only.
-    #[allow(dead_code)]
     pub(crate) fn new(id: String, data: Map<String, Value>, valid_from: i64, txn_id: i64) -> Self {
         Self {
             id,
@@ -32,7 +31,6 @@ impl Document {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn new_history(
         id: String,
         data: Map<String, Value>,
@@ -146,7 +144,6 @@ pub struct QueryResult {
 
 impl QueryResult {
     /// Creates a new `QueryResult`.  For internal use only.
-    #[allow(dead_code)]
     pub(crate) fn new(documents: Vec<Document>) -> Self {
         Self { documents }
     }
