@@ -4,6 +4,9 @@ on:
   pull_request:
     types: [opened, edited, reopened, synchronize]
 
+# The check reads the PR body from the event payload and needs no token.
+permissions: {}
+
 jobs:
   issue-link:
     runs-on: ubuntu-latest
