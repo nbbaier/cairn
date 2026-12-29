@@ -273,6 +273,69 @@ mod tests {
         );
     }
 
+    /// The formatter here and the parser in `storage.rs` are separate
+    /// implementations. A timestamp read off a document has to select the
+    /// same instant when it is handed back to a temporal query, so they must
+    /// be exact inverses across the whole four-digit-year range.
+    #[test]
+    fn formatting_and_parsing_are_inverses_across_the_calendar() {
+        use crate::storage::iso8601_to_epoch_ms;
+
+        const FIRST: i64 = -62_135_596_800_000; // 0001-01-01T00:00:00.000Z
+        const LAST: i64 = 253_402_300_799_999; // 9999-12-31T23:59:59.999Z
+        assert_eq!(epoch_ms_to_iso8601(FIRST), "0001-01-01T00:00:00.000Z");
+        assert_eq!(epoch_ms_to_iso8601(LAST), "9999-12-31T23:59:59.999Z");
+
+        let round_trips = |ms: i64| {
+            let iso = epoch_ms_to_iso8601(ms);
+            assert_eq!(iso.len(), 24, "{ms} formatted as {iso}");
+            assert_eq!(iso8601_to_epoch_ms(&iso).unwrap(), ms, "via {iso}");
+        };
+
+        // A step of about 37.3 days, coprime with the day, hour, minute and
+        // second lengths, lands on every month, time of day and millisecond.
+        let mut ms = FIRST;
+        while ms <= LAST {
+            round_trips(ms);
+            ms += 3_224_179_573;
+        }
+
+        // The instants either side of every boundary the algorithms branch on.
+        for edge in [
+            FIRST,
+            LAST,
+            0,                  // the epoch
+            -1,                 // 1969-12-31T23:59:59.999Z
+            -86_400_000,        // one day before the epoch
+            951_782_400_000,    // 2000-02-29, leap day in a century year
+            951_868_800_000,    // 2000-03-01
+            -2_203_891_200_000, // 1900-03-01, after a century non-leap February
+            1_709_164_800_000,  // 2024-02-29
+            1_735_689_600_000,  // 2025-01-01
+            4_107_542_400_000,  // 2100-03-01
+        ] {
+            for ms in [edge - 1, edge, edge + 1] {
+                if (FIRST..=LAST).contains(&ms) {
+                    round_trips(ms);
+                }
+            }
+        }
+
+        assert_eq!(epoch_ms_to_iso8601(-1), "1969-12-31T23:59:59.999Z");
+        assert_eq!(
+            epoch_ms_to_iso8601(951_782_400_000),
+            "2000-02-29T00:00:00.000Z"
+        );
+        assert_eq!(
+            epoch_ms_to_iso8601(-2_203_891_200_000),
+            "1900-03-01T00:00:00.000Z"
+        );
+        assert_eq!(
+            epoch_ms_to_iso8601(4_107_542_400_000),
+            "2100-03-01T00:00:00.000Z"
+        );
+    }
+
     // ------------------------------------------------------------------
     // Document accessor tests
     // ------------------------------------------------------------------
