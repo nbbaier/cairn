@@ -136,7 +136,7 @@ CREATE INDEX _events_history_idx
 
 ### Versioning via BEFORE triggers
 
-**Implemented.** SQLite BEFORE UPDATE and BEFORE DELETE triggers on `_T_current` capture before-images into `_T_history`. The triggers read `(txn_id, timestamp)` from the `_cairn_tx_context` system table, which the Rust layer populates at the start of each write transaction and clears after commit.
+**Implemented.** SQLite BEFORE UPDATE and BEFORE DELETE triggers on `_T_current` capture before-images into `_T_history`. The triggers read `(txn_id, timestamp)` from the `_cairn_tx_context` system table, which the Rust layer populates at the start of each write transaction and clears as part of its commit.
 
 This approach was chosen over Turso CDC (the original plan) because v0.1 targets vanilla SQLite. The trigger-based mechanism is atomic (runs inside the same transaction as the mutation) and cairndb owns the physical schema entirely, avoiding the fragility concern with user-controlled triggers. When migrating to Turso CDC, the triggers are dropped — the history table schema stays identical.
 
@@ -274,12 +274,12 @@ SQL:2011 period predicates (`CONTAINS`, `OVERLAPS`, `PRECEDES`, `SUCCEEDS`, `IMM
 -- User writes:
 ERASE FROM users WHERE _id = 'user-123';
 
--- Compiler emits:
+-- The storage engine runs, in one transaction:
 DELETE FROM _users_current WHERE _id = 'user-123';
 DELETE FROM _users_history WHERE _id = 'user-123';
 -- Log the erasure request (without the erased document data) for audit
-INSERT INTO _erasure_log (_table, _id, _erased_at)
-VALUES ('users', 'user-123', '2026-04-04T12:00:00.000Z');
+INSERT INTO _erasure_log (table_name, doc_id, erased_at)
+VALUES ('users', 'user-123', 1775304000000);  -- epoch milliseconds
 ```
 
 
