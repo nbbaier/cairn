@@ -226,3 +226,28 @@ Actionable carve-outs from that audit now live on GitHub: the parser fuzz target
 **Rationale:** Moving a version into history must not change the meaning of its transaction identity. If transaction 1 inserts a document and transaction 2 updates it, the original version belongs to transaction 1 and its replacement belongs to transaction 2. Using the ending transaction for historical versions conflates creation with archival; carrying both identities would be explicit but expands the metadata contract without a demonstrated need.
 
 **Implementation gap:** This decision establishes the intended model; this documentation change does not change stored data or engine behavior. The current history triggers store the ending transaction ID, contrary to the `Document::txn_id()` documentation. A follow-up must align historical-version metadata and tests with this decision and address compatibility with existing databases. The original creating transaction ID is not reliably recoverable from timestamps alone, since multiple transactions can share a millisecond; existing historical IDs must not simply be relabeled as creating IDs.
+
+## 27. Table Name Case: Follow SQLite
+
+**Decision:** Table names are case-insensitive, as SQLite identifiers are: `Events`, `events` and `EVENTS` name one table on every path, reads and writes alike. Names are not normalised; the allowlist `^[a-zA-Z_][a-zA-Z0-9_]*$` is unchanged.
+
+**Rationale:** cairndb interpolates the table name into physical table names, so SQLite already resolved writes case-insensitively: `insert("Events", ..)` followed by `insert("events", ..)` wrote to one table. Only the existence check before reads compared names byte-for-byte, so the same pair could be written through either spelling but read through one. Matching SQLite everywhere is the only consistent option that does not require migrating existing databases; folding names to one case would be a second rule layered on top of SQLite's.
+
+## 28. Document Nesting Limit: 127 Levels
+
+**Decision:** A document may be nested at most 127 levels deep, counting the document itself as the first level. Deeper documents are rejected on write: `insert` and `update` return `Error::Json`, and a deeper document literal is a parse error.
+
+**Rationale:** `serde_json` refuses to deserialise beyond 128 levels of recursion, so a deeper document could be stored but never read back, and its presence made every query of its table fail. The limit is enforced where the data enters instead of raising the reader's limit, which would trade a clear error for unbounded recursion. The literal parser applies the same bound because it is recursive too: without it, a statement with enough opening braces overflowed the stack.
+
+## 29. SQL Mutation Edge Cases
+
+**Decision:**
+
+- `UPDATE ... SET` accepts literal values only (strings, numbers, booleans, `NULL`). The `SET` list is a merge patch (Decision #16), so `SET a = NULL` removes `a`.
+- A column named twice in one `SET` list is a parse error, as in INSERT (Decision #25).
+- `_id` cannot be assigned: it identifies the document.
+- `UPDATE` and `DELETE` of a document or table that does not exist are errors (`DocumentNotFound`, `TableNotFound`) and record no transaction.
+- `ERASE` of a document or table that does not exist succeeds. When the table exists the erasure is still logged.
+- The parser applies the table-name allowlist itself, so an invalid name is a parse error in every statement before the storage engine is reached.
+
+**Rationale:** Each rule picks the reading that cannot lose or invent data. Last-assignment-wins on a repeated column silently discards a value the user wrote. A missed `UPDATE` or `DELETE` is far more likely a wrong ID than an intended no-op, so it is reported. `ERASE` is the exception because its contract is about the end state, "no version of this document remains", which already holds for an unknown ID, and a caller retrying an erasure must not fail the second time. Validating table names in the parser as well as the engine keeps one error category for malformed statements; the engine's check remains the safety boundary.
