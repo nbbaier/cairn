@@ -2,6 +2,7 @@ use serde_json::{Map, Value};
 
 use crate::error::{Error, Result};
 use crate::ir::Statement;
+use crate::scanner::Scanner;
 
 /// Parses column/value and Endb-style document-literal INSERT statements.
 pub(crate) fn parse_insert(sql: &str) -> Result<Statement> {
@@ -14,8 +15,7 @@ pub(crate) fn parse_insert(sql: &str) -> Result<Statement> {
     s.skip_whitespace();
     match s.peek() {
         Some('{') => {
-            let input = s.rest();
-            let data = crate::doc_literal::parse_document(input)?;
+            let data = crate::doc_literal::parse_document(&mut s)?;
             return Ok(Statement::Insert { table, data });
         }
         Some('(') => {}
@@ -127,8 +127,13 @@ fn parse_value(s: &mut Scanner) -> Result<Value> {
         None => Err(Error::Parse(
             "expected a value, found end of input".to_string(),
         )),
-        Some('\'') => s.string_literal(),
-        Some(c) if c == '-' || c.is_ascii_digit() => s.number_literal(),
+        Some('\'') => s
+            .string_literal()
+            .map(Value::String)
+            .ok_or_else(|| Error::Parse("unterminated string literal".to_string())),
+        Some(c) if c == '-' || c.is_ascii_digit() => s
+            .number_literal()
+            .map_err(|text| Error::Parse(format!("invalid number literal '{text}'"))),
         _ => {
             let word = s.peek_word();
             if word.eq_ignore_ascii_case("TRUE") {
@@ -148,184 +153,6 @@ fn parse_value(s: &mut Scanner) -> Result<Value> {
             } else {
                 Err(Error::Parse(format!("unsupported value '{word}'")))
             }
-        }
-    }
-}
-
-/// Char-boundary-safe cursor over the SQL text. `pos` is a byte offset that
-/// only ever advances by whole chars, so slicing at it never splits a char.
-struct Scanner<'a> {
-    src: &'a str,
-    pos: usize,
-}
-
-impl<'a> Scanner<'a> {
-    fn new(src: &'a str) -> Self {
-        Scanner { src, pos: 0 }
-    }
-
-    fn rest(&self) -> &'a str {
-        &self.src[self.pos..]
-    }
-
-    fn peek(&self) -> Option<char> {
-        self.rest().chars().next()
-    }
-
-    fn bump(&mut self) -> Option<char> {
-        let c = self.peek()?;
-        self.pos += c.len_utf8();
-        Some(c)
-    }
-
-    fn skip_whitespace(&mut self) {
-        while self.peek().is_some_and(char::is_whitespace) {
-            self.bump();
-        }
-    }
-
-    /// The bare word (identifier chars) at the cursor, without consuming it.
-    fn peek_word(&self) -> &'a str {
-        let rest = self.rest();
-        let end = rest
-            .char_indices()
-            .find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '_'))
-            .map_or(rest.len(), |(i, _)| i);
-        &rest[..end]
-    }
-
-    fn consume_word(&mut self) {
-        self.pos += self.peek_word().len();
-    }
-
-    fn expect_keyword(&mut self, keyword: &str) -> Result<()> {
-        self.skip_whitespace();
-        let word = self.peek_word();
-        if word.eq_ignore_ascii_case(keyword) {
-            self.consume_word();
-            Ok(())
-        } else if word.is_empty() {
-            Err(Error::Parse(format!(
-                "expected {keyword}, found end of input"
-            )))
-        } else {
-            Err(Error::Parse(format!("expected {keyword}, found '{word}'")))
-        }
-    }
-
-    fn identifier(&mut self, what: &str) -> Result<String> {
-        self.skip_whitespace();
-        if self.peek() == Some('"') {
-            return self.quoted_identifier(what);
-        }
-        let word = self.peek_word();
-        match word.chars().next() {
-            Some(c) if c.is_ascii_alphabetic() || c == '_' => {
-                self.consume_word();
-                Ok(word.to_string())
-            }
-            _ => Err(Error::Parse(format!("expected {what}"))),
-        }
-    }
-
-    /// Parses a bare or quoted table identifier, then applies the same
-    /// restricted identifier shape required by cairndb-core. Keeping this
-    /// check in the parser makes quoted and unquoted invalid names fail at
-    /// the same SQL boundary without coupling the two lower-level crates.
-    fn table_identifier(&mut self) -> Result<String> {
-        let table = self.identifier("table name")?;
-        let mut chars = table.chars();
-        let valid = chars
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if valid {
-            Ok(table)
-        } else {
-            Err(Error::Parse("invalid table name".to_string()))
-        }
-    }
-
-    /// Double-quoted identifier, matching what sqlparser-rs accepts for
-    /// CREATE/SELECT; `""` inside is an escaped quote. The unquoted name is
-    /// returned as-is — core re-validates table names.
-    fn quoted_identifier(&mut self, what: &str) -> Result<String> {
-        self.bump(); // opening quote
-        let mut out = String::new();
-        loop {
-            match self.bump() {
-                None => return Err(Error::Parse(format!("unterminated quoted {what}"))),
-                Some('"') => {
-                    if self.peek() == Some('"') {
-                        self.bump();
-                        out.push('"');
-                    } else if out.is_empty() {
-                        return Err(Error::Parse(format!("empty quoted {what}")));
-                    } else {
-                        return Ok(out);
-                    }
-                }
-                Some(c) => out.push(c),
-            }
-        }
-    }
-
-    /// Single-quoted string; `''` inside is an escaped quote.
-    fn string_literal(&mut self) -> Result<Value> {
-        self.bump(); // opening quote
-        let mut out = String::new();
-        loop {
-            match self.bump() {
-                None => return Err(Error::Parse("unterminated string literal".to_string())),
-                Some('\'') => {
-                    if self.peek() == Some('\'') {
-                        self.bump();
-                        out.push('\'');
-                    } else {
-                        return Ok(Value::String(out));
-                    }
-                }
-                Some(c) => out.push(c),
-            }
-        }
-    }
-
-    /// Optional leading `-`, then digits and at most the chars of a decimal
-    /// literal. Parses as i64 first, then f64.
-    fn number_literal(&mut self) -> Result<Value> {
-        let start = self.pos;
-        if self.peek() == Some('-') {
-            self.bump();
-        }
-        while self.peek().is_some_and(|c| c.is_ascii_digit() || c == '.') {
-            self.bump();
-        }
-        let text = &self.src[start..self.pos];
-        if let Ok(i) = text.parse::<i64>() {
-            return Ok(Value::Number(i.into()));
-        }
-        if let Ok(f) = text.parse::<f64>() {
-            if let Some(n) = serde_json::Number::from_f64(f) {
-                return Ok(Value::Number(n));
-            }
-        }
-        Err(Error::Parse(format!("invalid number literal '{text}'")))
-    }
-
-    /// Consumes an optional trailing `;` and asserts nothing else remains.
-    fn expect_end(&mut self) -> Result<()> {
-        self.skip_whitespace();
-        if self.peek() == Some(';') {
-            self.bump();
-            self.skip_whitespace();
-        }
-        if self.pos == self.src.len() {
-            Ok(())
-        } else {
-            Err(Error::Parse(format!(
-                "unexpected trailing input '{}'",
-                self.rest().trim()
-            )))
         }
     }
 }

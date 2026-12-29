@@ -1,30 +1,38 @@
-use serde_json::{Map, Number, Value};
+use serde_json::{Map, Value};
 
 use crate::error::{Error, Result};
+use crate::scanner::Scanner;
 
-/// Parses one Endb-style document literal.
-pub(crate) fn parse_document(input: &str) -> Result<Map<String, Value>> {
-    let mut parser = Parser::new(input);
-    parser.skip_whitespace();
+/// Parses one Endb-style document literal starting at the scanner's cursor,
+/// and requires that nothing but an optional `;` follows it.
+///
+/// Error positions are byte offsets into the scanner's whole text, so when
+/// the literal is part of a statement they point into that statement.
+pub(crate) fn parse_document(scanner: &mut Scanner<'_>) -> Result<Map<String, Value>> {
+    let mut parser = Parser { scanner, depth: 0 };
+    parser.scanner.skip_whitespace();
     let document = parser.object()?;
-    parser.skip_whitespace();
-    if parser.peek() == Some(';') {
-        parser.bump();
-        parser.skip_whitespace();
+
+    let s = &mut *parser.scanner;
+    s.skip_whitespace();
+    if s.peek() == Some(';') {
+        s.bump();
+        s.skip_whitespace();
     }
-    if parser.peek() == Some(',') {
-        let comma = parser.pos;
-        parser.bump();
-        parser.skip_whitespace();
-        if parser.peek() == Some('{') {
+    let trailing = s.pos();
+    if s.peek() == Some(',') {
+        s.bump();
+        s.skip_whitespace();
+        if s.peek() == Some('{') {
             return Err(Error::Unsupported(
                 "multiple document literals are not supported".to_string(),
             ));
         }
-        parser.pos = comma;
     }
-    if parser.peek().is_some() {
-        return Err(parser.error("unexpected trailing input"));
+    if trailing != s.pos() || s.peek().is_some() {
+        return Err(Error::Parse(format!(
+            "unexpected trailing input at byte {trailing}"
+        )));
     }
     Ok(document)
 }
@@ -37,20 +45,16 @@ pub(crate) fn parse_document(input: &str) -> Result<Map<String, Value>> {
 /// document `cairndb-core` can store and read back.
 const MAX_NESTING_DEPTH: usize = 127;
 
-struct Parser<'a> {
-    input: &'a str,
-    pos: usize,
+/// The document-literal grammar, driven over the shared [`Scanner`].
+struct Parser<'s, 'a> {
+    scanner: &'s mut Scanner<'a>,
     /// Number of objects and arrays currently open around the cursor.
     depth: usize,
 }
 
-impl<'a> Parser<'a> {
-    fn new(input: &'a str) -> Self {
-        Self {
-            input,
-            pos: 0,
-            depth: 0,
-        }
+impl Parser<'_, '_> {
+    fn error(&self, message: &str) -> Error {
+        Error::Parse(format!("{message} at byte {}", self.scanner.pos()))
     }
 
     /// Records that a `{` or `[` at the cursor opens one more level.
@@ -64,30 +68,6 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn rest(&self) -> &'a str {
-        &self.input[self.pos..]
-    }
-
-    fn peek(&self) -> Option<char> {
-        self.rest().chars().next()
-    }
-
-    fn bump(&mut self) -> Option<char> {
-        let ch = self.peek()?;
-        self.pos += ch.len_utf8();
-        Some(ch)
-    }
-
-    fn skip_whitespace(&mut self) {
-        while self.peek().is_some_and(char::is_whitespace) {
-            self.bump();
-        }
-    }
-
-    fn error(&self, message: &str) -> Error {
-        Error::Parse(format!("{message} at byte {}", self.pos))
-    }
-
     fn object(&mut self) -> Result<Map<String, Value>> {
         self.enter()?;
         let map = self.object_body()?;
@@ -96,40 +76,39 @@ impl<'a> Parser<'a> {
     }
 
     fn object_body(&mut self) -> Result<Map<String, Value>> {
-        let start = self.pos;
-        if self.bump() != Some('{') {
+        let start = self.scanner.pos();
+        if self.scanner.bump() != Some('{') {
             return Err(self.error("expected '{'"));
         }
-        self.skip_whitespace();
+        self.scanner.skip_whitespace();
         let mut map = Map::new();
-        if self.peek() == Some('}') {
-            self.bump();
+        if self.scanner.peek() == Some('}') {
+            self.scanner.bump();
             return Ok(map);
         }
         loop {
             let key = self.key()?;
-            self.skip_whitespace();
-            if self.peek() != Some(':') {
+            self.scanner.skip_whitespace();
+            if self.scanner.peek() != Some(':') {
                 return Err(self.error("expected ':' after object key"));
             }
-            self.bump();
+            self.scanner.bump();
             let value = self.value()?;
             map.insert(key, value);
-            self.skip_whitespace();
-            match self.peek() {
+            self.scanner.skip_whitespace();
+            match self.scanner.peek() {
                 Some('}') => {
-                    self.bump();
+                    self.scanner.bump();
                     return Ok(map);
                 }
                 Some(',') => {
-                    self.bump();
-                    self.skip_whitespace();
-                    if self.peek() == Some('}') {
+                    self.scanner.bump();
+                    self.scanner.skip_whitespace();
+                    if self.scanner.peek() == Some('}') {
                         return Err(self.error("trailing comma in object"));
                     }
                 }
                 None => {
-                    self.pos = self.input.len();
                     return Err(Error::Parse(format!("unclosed brace at byte {start}")));
                 }
                 _ => return Err(self.error("expected ',' or '}' in object")),
@@ -145,26 +124,26 @@ impl<'a> Parser<'a> {
     }
 
     fn array_body(&mut self) -> Result<Vec<Value>> {
-        let start = self.pos;
-        self.bump();
-        self.skip_whitespace();
+        let start = self.scanner.pos();
+        self.scanner.bump();
+        self.scanner.skip_whitespace();
         let mut values = Vec::new();
-        if self.peek() == Some(']') {
-            self.bump();
+        if self.scanner.peek() == Some(']') {
+            self.scanner.bump();
             return Ok(values);
         }
         loop {
             values.push(self.value()?);
-            self.skip_whitespace();
-            match self.peek() {
+            self.scanner.skip_whitespace();
+            match self.scanner.peek() {
                 Some(']') => {
-                    self.bump();
+                    self.scanner.bump();
                     return Ok(values);
                 }
                 Some(',') => {
-                    self.bump();
-                    self.skip_whitespace();
-                    if self.peek() == Some(']') {
+                    self.scanner.bump();
+                    self.scanner.skip_whitespace();
+                    if self.scanner.peek() == Some(']') {
                         return Err(self.error("trailing comma in array"));
                     }
                 }
@@ -176,97 +155,53 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// A bare identifier or a single-quoted string.
     fn key(&mut self) -> Result<String> {
-        self.skip_whitespace();
-        if self.peek() == Some('\'') {
-            return self.string();
+        self.scanner.skip_whitespace();
+        match self.scanner.peek() {
+            None => return Err(self.error("expected object key")),
+            Some('\'') => return self.string(),
+            Some(_) => {}
         }
-        let start = self.pos;
-        let first = self
-            .peek()
-            .ok_or_else(|| self.error("expected object key"))?;
-        if !(first.is_ascii_alphabetic() || first == '_') {
+        let word = self.scanner.peek_word();
+        if !word.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
             return Err(self.error("invalid object key"));
         }
-        self.bump();
-        while self
-            .peek()
-            .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-        {
-            self.bump();
-        }
-        Ok(self.input[start..self.pos].to_string())
+        self.scanner.consume_word();
+        Ok(word.to_string())
     }
 
     fn value(&mut self) -> Result<Value> {
-        self.skip_whitespace();
-        match self.peek() {
+        self.scanner.skip_whitespace();
+        match self.scanner.peek() {
             Some('{') => Ok(Value::Object(self.object()?)),
             Some('[') => Ok(Value::Array(self.array()?)),
             Some('\'') => Ok(Value::String(self.string()?)),
             Some('-' | '0'..='9') => self.number(),
             Some(ch) if ch.is_ascii_alphabetic() || ch == '_' => self.keyword(),
-            Some(_) => Err(self.error("expected value")),
-            None => Err(self.error("expected value")),
+            _ => Err(self.error("expected value")),
         }
     }
 
     fn string(&mut self) -> Result<String> {
-        let start = self.pos;
-        self.bump();
-        let mut output = String::new();
-        loop {
-            match self.bump() {
-                Some('\'') if self.peek() == Some('\'') => {
-                    self.bump();
-                    output.push('\'');
-                }
-                Some('\'') => return Ok(output),
-                Some(ch) => output.push(ch),
-                None => {
-                    return Err(Error::Parse(format!("unclosed quote at byte {start}")));
-                }
-            }
-        }
+        let start = self.scanner.pos();
+        self.scanner
+            .string_literal()
+            .ok_or_else(|| Error::Parse(format!("unclosed quote at byte {start}")))
     }
 
     fn number(&mut self) -> Result<Value> {
-        let start = self.pos;
-        if self.peek() == Some('-') {
-            self.bump();
-        }
-        while self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
-            self.bump();
-        }
-        if self.peek() == Some('.') {
-            self.bump();
-            while self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
-                self.bump();
-            }
-        }
-        let text = &self.input[start..self.pos];
-        if let Ok(value) = text.parse::<i64>() {
-            return Ok(Value::Number(value.into()));
-        }
-        if let Ok(value) = text.parse::<f64>() {
-            if let Some(number) = Number::from_f64(value) {
-                return Ok(Value::Number(number));
-            }
-        }
-        Err(Error::Parse(format!(
-            "invalid number literal '{text}' at byte {start}"
-        )))
+        let start = self.scanner.pos();
+        self.scanner.number_literal().map_err(|text| {
+            Error::Parse(format!("invalid number literal '{text}' at byte {start}"))
+        })
     }
 
+    /// `true`, `false` or `null`, in any case.
     fn keyword(&mut self) -> Result<Value> {
-        let start = self.pos;
-        while self
-            .peek()
-            .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-        {
-            self.bump();
-        }
-        let word = &self.input[start..self.pos];
+        let start = self.scanner.pos();
+        let word = self.scanner.peek_word();
+        self.scanner.consume_word();
         if word.eq_ignore_ascii_case("true") {
             Ok(Value::Bool(true))
         } else if word.eq_ignore_ascii_case("false") {
@@ -285,6 +220,11 @@ impl<'a> Parser<'a> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Parses `input` as a statement consisting of just a document literal.
+    fn parse_document(input: &str) -> Result<Map<String, Value>> {
+        super::parse_document(&mut Scanner::new(input))
+    }
 
     #[test]
     fn parses_scalars_nested_values_and_unicode() {

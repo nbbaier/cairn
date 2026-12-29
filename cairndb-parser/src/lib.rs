@@ -4,6 +4,7 @@ pub mod ir;
 mod doc_literal;
 mod insert;
 mod parse;
+mod scanner;
 mod standard;
 mod temporal;
 
