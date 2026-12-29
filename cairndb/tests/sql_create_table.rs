@@ -76,3 +76,21 @@ fn sql_create_table_returns_empty_query_result() {
     assert_eq!(result.len(), 0);
     assert!(result.is_empty());
 }
+
+#[test]
+fn sql_invalid_table_name_is_a_parse_error_in_every_statement() {
+    let db = Database::open_in_memory().unwrap();
+
+    for sql in [
+        r#"CREATE TABLE "bad name""#,
+        r#"SELECT * FROM "bad name""#,
+        r#"INSERT INTO "bad name" (a) VALUES (1)"#,
+    ] {
+        let err = db.sql(sql).unwrap_err();
+        assert!(matches!(err, cairndb::Error::Parse(_)), "{sql}: {err}");
+        assert!(
+            err.to_string().contains("invalid table name 'bad name'"),
+            "{sql}: {err}"
+        );
+    }
+}

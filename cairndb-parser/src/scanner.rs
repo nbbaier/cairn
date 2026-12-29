@@ -9,6 +9,29 @@ use serde_json::{Number, Value};
 
 use crate::error::{Error, Result};
 
+/// Checks `name` against the table-name shape `cairndb-core` requires,
+/// `^[a-zA-Z_][a-zA-Z0-9_]*$`.
+///
+/// Core validates again and remains the authority (the two crates cannot
+/// share code, Decision #3). Checking here as well means every statement
+/// reports a bad name the same way, as a parse error, whether the name was
+/// quoted or not.
+pub(crate) fn validate_table_name(name: &str) -> Result<()> {
+    let mut chars = name.chars();
+    let valid = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if valid {
+        Ok(())
+    } else {
+        Err(Error::Parse(format!(
+            "invalid table name '{name}': expected a letter or underscore \
+             followed by letters, digits or underscores"
+        )))
+    }
+}
+
 /// Char-boundary-safe cursor over the SQL text. `pos` is a byte offset that
 /// only ever advances by whole chars, so slicing at it never splits a char.
 pub(crate) struct Scanner<'a> {
@@ -98,22 +121,12 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    /// Parses a bare or quoted table identifier, then applies the same
-    /// restricted identifier shape required by cairndb-core. Keeping this
-    /// check in the parser makes quoted and unquoted invalid names fail at
-    /// the same SQL boundary without coupling the two lower-level crates.
+    /// Parses a bare or quoted table identifier and validates it with
+    /// [`validate_table_name`].
     pub(crate) fn table_identifier(&mut self) -> Result<String> {
         let table = self.identifier("table name")?;
-        let mut chars = table.chars();
-        let valid = chars
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if valid {
-            Ok(table)
-        } else {
-            Err(Error::Parse("invalid table name".to_string()))
-        }
+        validate_table_name(&table)?;
+        Ok(table)
     }
 
     /// Double-quoted identifier, matching what sqlparser-rs accepts for
@@ -264,6 +277,26 @@ mod tests {
 
         assert_eq!(Scanner::new("'open").string_literal(), None);
         assert_eq!(Scanner::new("'ends with escape''").string_literal(), None);
+    }
+
+    #[test]
+    fn table_names_are_validated_after_unquoting() {
+        for ok in ["events", "_private", "Table1", "_"] {
+            assert!(validate_table_name(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "1abc", "bad name", "semi;colon", "naïve", "a-b", "a.b"] {
+            let err = validate_table_name(bad).unwrap_err();
+            assert!(matches!(err, Error::Parse(_)), "{bad}: {err}");
+            assert!(err.to_string().contains("invalid table name"), "{bad}");
+        }
+
+        assert_eq!(
+            Scanner::new(r#" "events" rest"#)
+                .table_identifier()
+                .unwrap(),
+            "events"
+        );
+        assert!(Scanner::new(r#""bad name""#).table_identifier().is_err());
     }
 
     #[test]

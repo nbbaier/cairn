@@ -337,7 +337,9 @@ fn plain_table(table: &ast::TableWithJoins) -> Result<String> {
     table_name(name)
 }
 
-/// Extracts a single unqualified table name.
+/// Extracts a single unqualified table name and validates its shape, so an
+/// invalid name is a parse error here exactly as it is in the hand-written
+/// parsers.
 fn table_name(name: &ast::ObjectName) -> Result<String> {
     let [part] = name.0.as_slice() else {
         return Err(Error::Unsupported(
@@ -347,6 +349,7 @@ fn table_name(name: &ast::ObjectName) -> Result<String> {
     let ident = part
         .as_ident()
         .ok_or_else(|| Error::Parse("expected a simple identifier for table name".to_string()))?;
+    crate::scanner::validate_table_name(&ident.value)?;
     Ok(ident.value.clone())
 }
 
@@ -511,6 +514,22 @@ mod tests {
                 table: "events".to_string()
             }
         );
+    }
+
+    #[test]
+    fn invalid_table_names_are_parse_errors() {
+        for sql in [
+            r#"CREATE TABLE "bad name""#,
+            r#"SELECT * FROM "bad name""#,
+            r#"SELECT * FROM "1abc""#,
+        ] {
+            let err = parse_standard(sql, None).unwrap_err();
+            assert!(matches!(err, Error::Parse(_)), "{sql}: {err}");
+            assert!(
+                err.to_string().contains("invalid table name"),
+                "{sql}: {err}"
+            );
+        }
     }
 
     #[test]
