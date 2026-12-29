@@ -190,26 +190,24 @@ pub(crate) fn insert(
 ) -> Result<Document> {
     // Validate: data must be a JSON object
     let map: Map<String, Value> = serde_json::from_value(data)?;
+    let data_json = serde_json::to_string(&map)?;
 
     // Auto-create table (validates name, idempotent)
     schema::ensure_table(conn, cache, table)?;
 
+    let id = uuid::Uuid::now_v7().hyphenated().to_string();
+
     // Begin write transaction
     let (txn_id, ts) = versioning::begin_write(conn)?;
 
-    let id = uuid::Uuid::now_v7().hyphenated().to_string();
-    let data_json = serde_json::to_string(&Value::Object(map.clone()));
-
-    let execute_result = data_json.map_err(Error::Json).and_then(|json_str| {
-        execute_cached(
-            conn,
-            &format!(
-                "INSERT INTO _{table}_current (_id, _data, _valid_from, _txn_id) \
-                 VALUES (?1, jsonb(?2), ?3, ?4)"
-            ),
-            rusqlite::params![id, json_str, ts, txn_id],
-        )
-    });
+    let execute_result = execute_cached(
+        conn,
+        &format!(
+            "INSERT INTO _{table}_current (_id, _data, _valid_from, _txn_id) \
+             VALUES (?1, jsonb(?2), ?3, ?4)"
+        ),
+        rusqlite::params![id, data_json, ts, txn_id],
+    );
 
     match execute_result {
         Ok(_) => {
