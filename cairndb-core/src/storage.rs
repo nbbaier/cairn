@@ -37,15 +37,6 @@ fn table_exists(conn: &Connection, table_name: &str) -> Result<bool> {
     Ok(count > 0)
 }
 
-/// Returns `true` if a document with `id` exists in `_T_current`.
-fn doc_exists(conn: &Connection, table_name: &str, id: &str) -> Result<bool> {
-    let mut stmt = conn.prepare_cached(&format!(
-        "SELECT COUNT(*) FROM _{table_name}_current WHERE _id = ?1"
-    ))?;
-    let count: i64 = stmt.query_row(rusqlite::params![id], |row| row.get(0))?;
-    Ok(count > 0)
-}
-
 /// Executes a DML statement through the connection's prepared-statement cache.
 ///
 /// Every statement in this module has a fixed text per table, so preparing it
@@ -213,7 +204,8 @@ pub(crate) fn insert(
 
 /// Updates an existing document in `table` using JSON Merge Patch (RFC 7396).
 ///
-/// Verifies the table and document exist before beginning the transaction.
+/// Returns `Error::TableNotFound` / `Error::DocumentNotFound` if the target doesn't
+/// exist; a miss rolls the transaction back and records nothing.
 /// The BEFORE UPDATE trigger copies the old row to history automatically.
 /// Returns the updated [`Document`].
 ///
@@ -232,25 +224,27 @@ pub(crate) fn update(conn: &Connection, table: &str, id: &str, patch: Value) -> 
         return Err(Error::TableNotFound(table.to_string()));
     }
 
-    if !doc_exists(conn, table, id)? {
-        return Err(Error::DocumentNotFound(id.to_string()));
-    }
-
     let patch_json = serde_json::to_string(&patch_map)?;
 
-    versioning::write(conn, |txn_id, ts| {
-        execute_cached(
-            conn,
-            &format!(
-                "UPDATE _{table}_current \
-                 SET _data = json_patch(_data, jsonb(?1)), _valid_from = ?2, _txn_id = ?3 \
-                 WHERE _id = ?4"
-            ),
-            rusqlite::params![patch_json, ts, txn_id, id],
-        )
+    // RETURNING hands back the patched row from inside the transaction, so
+    // the existence check, the write and the read of the result are atomic.
+    let row = versioning::write(conn, |txn_id, ts| {
+        let mut stmt = conn.prepare_cached(&format!(
+            "UPDATE _{table}_current \
+             SET _data = json_patch(_data, jsonb(?1)), _valid_from = ?2, _txn_id = ?3 \
+             WHERE _id = ?4 \
+             RETURNING {CURRENT_COLUMNS}"
+        ))?;
+        match stmt.query_row(rusqlite::params![patch_json, ts, txn_id, id], current_row) {
+            Ok(row) => Ok(row),
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                Err(Error::DocumentNotFound(id.to_string()))
+            }
+            Err(e) => Err(Error::Sqlite(e)),
+        }
     })?;
 
-    read_current_doc(conn, table, id)
+    materialize_current(table, row)
 }
 
 /// Deletes a document from `_T_current`.
@@ -264,19 +258,18 @@ pub(crate) fn delete(conn: &Connection, table: &str, id: &str) -> Result<()> {
         return Err(Error::TableNotFound(table.to_string()));
     }
 
-    if !doc_exists(conn, table, id)? {
-        return Err(Error::DocumentNotFound(id.to_string()));
-    }
-
     versioning::write(conn, |_, _| {
-        execute_cached(
+        let deleted = execute_cached(
             conn,
             &format!("DELETE FROM _{table}_current WHERE _id = ?1"),
             rusqlite::params![id],
-        )
-    })?;
-
-    Ok(())
+        )?;
+        if deleted == 0 {
+            // Rolls the transaction back, so a miss leaves no trace.
+            return Err(Error::DocumentNotFound(id.to_string()));
+        }
+        Ok(())
+    })
 }
 
 /// Permanently erases a document from both current state and history.
@@ -1647,6 +1640,58 @@ mod tests {
             .collect();
         assert!(values.contains(&"v0"), "should include original v0");
         assert!(values.contains(&"v1"), "should include updated v1");
+    }
+
+    // ------------------------------------------------------------------
+    // A miss must not leave a transaction behind
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn update_and_delete_of_missing_document_record_no_transaction() {
+        let (conn, mut cache) = open_conn();
+        let doc = insert(&conn, &mut cache, "events", json!({"n": 1})).unwrap();
+        let txns = |conn: &Connection| -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM _transactions", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(txns(&conn), 1);
+
+        let err = update(&conn, "events", "missing", json!({"n": 2})).unwrap_err();
+        assert!(matches!(err, Error::DocumentNotFound(id) if id == "missing"));
+        let err = delete(&conn, "events", "missing").unwrap_err();
+        assert!(matches!(err, Error::DocumentNotFound(id) if id == "missing"));
+
+        assert_eq!(txns(&conn), 1, "failed writes must not be recorded");
+        assert!(conn.is_autocommit());
+        assert_eq!(history_count(&conn, "events", doc.id()), 0);
+        assert_eq!(
+            get(&conn, "events", doc.id()).unwrap().get("n"),
+            Some(&json!(1))
+        );
+    }
+
+    #[test]
+    fn update_returns_exactly_the_stored_document() {
+        let (conn, mut cache) = open_conn();
+        let doc = insert(
+            &conn,
+            &mut cache,
+            "events",
+            json!({"keep": {"a": [1, 2]}, "drop": true, "n": 1}),
+        )
+        .unwrap();
+
+        let updated = update(&conn, "events", doc.id(), json!({"drop": null, "n": 2.5})).unwrap();
+        let stored = get(&conn, "events", doc.id()).unwrap();
+
+        assert_eq!(updated.id(), stored.id());
+        assert_eq!(updated.data(), stored.data());
+        assert_eq!(updated.system_time(), stored.system_time());
+        assert_eq!(updated.txn_id(), stored.txn_id());
+        assert_eq!(
+            Value::Object(updated.data().clone()),
+            json!({"keep": {"a": [1, 2]}, "n": 2.5})
+        );
     }
 
     // ------------------------------------------------------------------
