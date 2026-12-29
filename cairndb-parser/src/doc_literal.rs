@@ -29,14 +29,39 @@ pub(crate) fn parse_document(input: &str) -> Result<Map<String, Value>> {
     Ok(document)
 }
 
+/// Deepest nesting of objects and arrays a document literal may have, counting
+/// the document itself as level 1.
+///
+/// The parser is recursive, so without a bound a literal like `{a: [[[[...`
+/// overflows the stack and aborts the process. 127 is also the deepest
+/// document `cairndb-core` can store and read back.
+const MAX_NESTING_DEPTH: usize = 127;
+
 struct Parser<'a> {
     input: &'a str,
     pos: usize,
+    /// Number of objects and arrays currently open around the cursor.
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
     fn new(input: &'a str) -> Self {
-        Self { input, pos: 0 }
+        Self {
+            input,
+            pos: 0,
+            depth: 0,
+        }
+    }
+
+    /// Records that a `{` or `[` at the cursor opens one more level.
+    fn enter(&mut self) -> Result<()> {
+        if self.depth == MAX_NESTING_DEPTH {
+            return Err(self.error(&format!(
+                "document literal is nested more than {MAX_NESTING_DEPTH} levels deep"
+            )));
+        }
+        self.depth += 1;
+        Ok(())
     }
 
     fn rest(&self) -> &'a str {
@@ -64,6 +89,13 @@ impl<'a> Parser<'a> {
     }
 
     fn object(&mut self) -> Result<Map<String, Value>> {
+        self.enter()?;
+        let map = self.object_body()?;
+        self.depth -= 1;
+        Ok(map)
+    }
+
+    fn object_body(&mut self) -> Result<Map<String, Value>> {
         let start = self.pos;
         if self.bump() != Some('{') {
             return Err(self.error("expected '{'"));
@@ -106,6 +138,13 @@ impl<'a> Parser<'a> {
     }
 
     fn array(&mut self) -> Result<Vec<Value>> {
+        self.enter()?;
+        let values = self.array_body()?;
+        self.depth -= 1;
+        Ok(values)
+    }
+
+    fn array_body(&mut self) -> Result<Vec<Value>> {
         let start = self.pos;
         self.bump();
         self.skip_whitespace();
@@ -303,6 +342,45 @@ mod tests {
             assert!(matches!(error, Error::Parse(_)), "{input}: {error}");
             assert!(error.to_string().contains("unexpected trailing input"));
         }
+    }
+
+    /// `{a: [[...[1]...]]}` with `levels` levels of nesting in total.
+    fn nested_literal(levels: usize) -> String {
+        format!(
+            "{{a: {}1{}}}",
+            "[".repeat(levels - 1),
+            "]".repeat(levels - 1)
+        )
+    }
+
+    #[test]
+    fn nesting_up_to_the_limit_is_accepted() {
+        let document = parse_document(&nested_literal(MAX_NESTING_DEPTH)).unwrap();
+        let mut value = &document["a"];
+        let mut levels = 1;
+        while let Value::Array(items) = value {
+            value = &items[0];
+            levels += 1;
+        }
+        assert_eq!(levels, MAX_NESTING_DEPTH);
+    }
+
+    #[test]
+    fn nesting_beyond_the_limit_is_a_parse_error_not_a_stack_overflow() {
+        for levels in [MAX_NESTING_DEPTH + 1, 100_000] {
+            let error = parse_document(&nested_literal(levels)).unwrap_err();
+            assert!(matches!(error, Error::Parse(_)), "{levels}: {error}");
+            assert!(error.to_string().contains("nested"), "{levels}: {error}");
+        }
+        // Deep objects take the same path as deep arrays.
+        let objects = format!("{}1{}", "{a: ".repeat(1_000), "}".repeat(1_000));
+        assert!(parse_document(&objects).is_err());
+    }
+
+    #[test]
+    fn sibling_containers_do_not_accumulate_depth() {
+        let wide = format!("{{a: [{}]}}", vec!["[{}]"; 1_000].join(", "));
+        assert!(parse_document(&wide).is_ok());
     }
 
     #[test]
