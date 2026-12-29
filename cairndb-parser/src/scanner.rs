@@ -160,8 +160,8 @@ impl<'a> Scanner<'a> {
     }
 
     /// Number at the cursor: an optional leading `-`, digits, and an optional
-    /// fraction. Integers that fit `i64` stay integers; everything else is a
-    /// float.
+    /// fraction. Integers that fit `i64` or `u64` stay exact integers;
+    /// everything else is a float.
     ///
     /// On failure returns the text that was scanned, leaving the caller to
     /// word the error for its own grammar.
@@ -178,6 +178,11 @@ impl<'a> Scanner<'a> {
         let text = &self.src[start..self.pos];
         if let Ok(i) = text.parse::<i64>() {
             return Ok(Value::Number(i.into()));
+        }
+        // Above i64::MAX but still exactly representable: without this the
+        // f64 fallback would silently round it.
+        if let Ok(u) = text.parse::<u64>() {
+            return Ok(Value::Number(u.into()));
         }
         if let Ok(f) = text.parse::<f64>() {
             if let Some(n) = Number::from_f64(f) {
@@ -202,5 +207,74 @@ impl<'a> Scanner<'a> {
                 self.rest().trim()
             )))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn number(text: &str) -> std::result::Result<Value, &str> {
+        Scanner::new(text).number_literal()
+    }
+
+    #[test]
+    fn integers_stay_exact_across_the_i64_and_u64_ranges() {
+        assert_eq!(number("0"), Ok(json!(0)));
+        assert_eq!(number("-9223372036854775808"), Ok(json!(i64::MIN)));
+        assert_eq!(number("9223372036854775807"), Ok(json!(i64::MAX)));
+        assert_eq!(
+            number("9223372036854775808"),
+            Ok(json!(9223372036854775808u64))
+        );
+        assert_eq!(number("18446744073709551615"), Ok(json!(u64::MAX)));
+        assert!(number("18446744073709551615").unwrap().is_u64());
+    }
+
+    #[test]
+    fn integers_beyond_u64_and_fractions_are_floats() {
+        assert_eq!(
+            number("18446744073709551616"),
+            Ok(json!(18446744073709551616.0))
+        );
+        assert_eq!(
+            number("-9223372036854775809"),
+            Ok(json!(-9223372036854775809.0))
+        );
+        assert_eq!(number("2.5"), Ok(json!(2.5)));
+        assert_eq!(number("-0.5"), Ok(json!(-0.5)));
+    }
+
+    #[test]
+    fn number_stops_at_the_first_char_outside_the_grammar() {
+        let mut s = Scanner::new("1.5.2");
+        assert_eq!(s.number_literal(), Ok(json!(1.5)));
+        assert_eq!(s.rest(), ".2");
+
+        assert_eq!(number("-"), Err("-"));
+        assert_eq!(number("-x"), Err("-"));
+    }
+
+    #[test]
+    fn string_literal_unescapes_doubled_quotes_and_reports_unterminated() {
+        let mut s = Scanner::new("'it''s' tail");
+        assert_eq!(s.string_literal().as_deref(), Some("it's"));
+        assert_eq!(s.rest(), " tail");
+
+        assert_eq!(Scanner::new("'open").string_literal(), None);
+        assert_eq!(Scanner::new("'ends with escape''").string_literal(), None);
+    }
+
+    #[test]
+    fn expect_keyword_names_what_it_found() {
+        let err = Scanner::new("  (1)").expect_keyword("VALUES").unwrap_err();
+        assert_eq!(err.to_string(), "parse error: expected VALUES");
+
+        let err = Scanner::new("   ").expect_keyword("VALUES").unwrap_err();
+        assert!(err.to_string().contains("found end of input"));
+
+        let err = Scanner::new("SET").expect_keyword("VALUES").unwrap_err();
+        assert!(err.to_string().contains("found 'SET'"));
     }
 }

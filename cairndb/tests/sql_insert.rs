@@ -193,3 +193,19 @@ fn insert_quoted_invalid_table_name_is_parse_error() {
         .unwrap_err();
     assert!(matches!(err, cairndb::Error::Parse(_)), "error was: {err}");
 }
+
+#[test]
+fn insert_large_unsigned_integer_is_stored_exactly() {
+    let db = Database::open_in_memory().unwrap();
+
+    // Above i64::MAX: must not be rounded through f64 on the way in or out.
+    db.sql("INSERT INTO t (a) VALUES (18446744073709551615)")
+        .unwrap();
+    db.sql("INSERT INTO t {a: 18446744073709551615}").unwrap();
+
+    let read = db.query("t").unwrap();
+    assert_eq!(read.len(), 2);
+    for doc in &read {
+        assert_eq!(doc.get("a"), Some(&json!(u64::MAX)));
+    }
+}
