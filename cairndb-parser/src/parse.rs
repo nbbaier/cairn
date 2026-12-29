@@ -5,6 +5,12 @@ use crate::ir::Statement;
 use crate::standard;
 use crate::temporal;
 
+/// Parses one SQL statement into a [`Statement`].
+///
+/// Returns [`Error::Parse`](crate::Error::Parse) for malformed input
+/// (including empty input and more than one statement) and
+/// [`Error::Unsupported`](crate::Error::Unsupported) for SQL outside the
+/// supported subset. A trailing `;` is allowed.
 pub fn parse(sql: &str) -> Result<Statement> {
     let trimmed = sql.trim();
     if trimmed.is_empty() {
