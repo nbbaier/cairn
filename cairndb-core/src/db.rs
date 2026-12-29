@@ -17,9 +17,10 @@ impl Database {
     /// Locks the connection, recovering from poisoning.
     ///
     /// A poisoned mutex means another thread panicked while holding the lock.
-    /// SQLite's own transaction state is consistent (an interrupted transaction
-    /// rolls back), so recovering the guard is safe — refusing forever would
-    /// brick the Database for the whole process.
+    /// The connection itself is still consistent: a write that was interrupted
+    /// mid-transaction is rolled back by the next write (see
+    /// `versioning::begin_write`), so recovering the guard is safe — refusing
+    /// forever would brick the Database for the whole process.
     fn conn(&self) -> std::sync::MutexGuard<'_, rusqlite::Connection> {
         self.conn
             .lock()

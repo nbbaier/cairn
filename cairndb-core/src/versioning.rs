@@ -36,6 +36,8 @@ use crate::error::{Error, Result};
 /// Starts a write transaction and records transaction metadata.
 ///
 /// Sequence:
+/// 0. If a transaction is somehow still open (a previous writer panicked
+///    mid-write), it is rolled back first.
 /// 1. `BEGIN` — opens a SQL transaction.
 /// 2. `DELETE FROM _cairn_tx_context` — clears any stale context row.
 /// 3. `INSERT INTO _transactions (timestamp) VALUES (?)` — registers the txn.
@@ -47,6 +49,14 @@ use crate::error::{Error, Result};
 /// epoch milliseconds.
 pub(crate) fn begin_write(conn: &Connection) -> Result<(i64, i64)> {
     let ts = now_epoch_ms()?;
+    // No write is ever legitimately in flight here: `Database` serialises
+    // access and every write commits or rolls back before returning. An open
+    // transaction can only be the remains of a writer that panicked while
+    // holding the connection, so discard it rather than fail every write
+    // from now on.
+    if !conn.is_autocommit() {
+        conn.execute_batch("ROLLBACK")?;
+    }
     conn.execute_batch("BEGIN")?;
     let result = (|| -> Result<(i64, i64)> {
         conn.prepare_cached("DELETE FROM _cairn_tx_context")?
@@ -280,6 +290,29 @@ mod tests {
         begin_write(&conn).unwrap();
         commit(&conn).unwrap();
         assert_eq!(txn_count(&conn), 1);
+    }
+
+    // ------------------------------------------------------------------
+    // An abandoned transaction is discarded by the next write
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn begin_write_discards_a_transaction_left_open() {
+        let conn = open_conn();
+
+        // Simulates a writer that panicked between begin_write and commit.
+        begin_write(&conn).unwrap();
+        assert!(!conn.is_autocommit());
+
+        let (txn_id, _) = begin_write(&conn).unwrap();
+        commit(&conn).unwrap();
+
+        assert!(conn.is_autocommit());
+        assert_eq!(txn_count(&conn), 1, "the abandoned write must be gone");
+        let stored: i64 = conn
+            .query_row("SELECT txn_id FROM _transactions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, txn_id);
     }
 
     // ------------------------------------------------------------------
