@@ -1,4 +1,5 @@
 use sqlparser::ast;
+use sqlparser::ast::helpers::stmt_create_table::CreateTableBuilder;
 use sqlparser::dialect::SQLiteDialect;
 use sqlparser::parser::Parser;
 
@@ -89,6 +90,46 @@ fn parse_create_table(ct: ast::CreateTable) -> Result<Statement> {
     if !ct.constraints.is_empty() {
         return Err(Error::Unsupported(
             "table constraints in CREATE TABLE are not supported".to_string(),
+        ));
+    }
+
+    // Table options sqlparser-rs accepts in the SQLite dialect. cairndb owns
+    // the physical schema, so none of them can be honoured.
+    let named_options = [
+        (ct.global.is_some(), "GLOBAL"),
+        (ct.transient, "TRANSIENT"),
+        (ct.without_rowid, "WITHOUT ROWID"),
+        (ct.strict, "STRICT"),
+        (ct.engine.is_some(), "ENGINE"),
+        (ct.comment.is_some(), "COMMENT"),
+        (ct.auto_increment_offset.is_some(), "AUTO_INCREMENT"),
+        (ct.default_charset.is_some(), "DEFAULT CHARSET"),
+        (ct.collation.is_some(), "COLLATE"),
+        (ct.on_commit.is_some(), "ON COMMIT"),
+        (ct.on_cluster.is_some(), "ON CLUSTER"),
+        (ct.order_by.is_some(), "ORDER BY"),
+        (!ct.with_options.is_empty(), "WITH (...)"),
+        (!ct.table_properties.is_empty(), "TBLPROPERTIES"),
+    ];
+    if let Some((_, option)) = named_options.iter().find(|(present, _)| *present) {
+        return Err(Error::Unsupported(format!(
+            "{option} in CREATE TABLE is not supported"
+        )));
+    }
+
+    // Everything else: the statement must be exactly what a bare
+    // `CREATE TABLE [IF NOT EXISTS] <name>` parses to. Comparing against that
+    // rather than checking fields one by one means an option this function
+    // has never heard of (including ones a newer sqlparser-rs adds) is
+    // rejected instead of silently ignored.
+    let bare = CreateTableBuilder::new(ct.name.clone())
+        .if_not_exists(ct.if_not_exists)
+        .hive_formats(Some(ast::HiveFormat::default()))
+        .build();
+    if bare != ast::Statement::CreateTable(ct.clone()) {
+        return Err(Error::Unsupported(
+            "table options in CREATE TABLE are not supported (only CREATE TABLE <name>)"
+                .to_string(),
         ));
     }
 
@@ -394,6 +435,58 @@ mod tests {
         let err = parse_standard("CREATE TEMPORARY TABLE t", None).unwrap_err();
         assert!(matches!(err, Error::Unsupported(_)));
         assert!(err.to_string().contains("TEMPORARY"));
+    }
+
+    #[test]
+    fn create_table_if_not_exists_and_empty_parens_are_plain_creates() {
+        for sql in [
+            "CREATE TABLE IF NOT EXISTS events",
+            "CREATE TABLE events ()",
+        ] {
+            assert_eq!(
+                parse_standard(sql, None).unwrap(),
+                Statement::CreateTable {
+                    table: "events".to_string()
+                },
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn create_table_options_rejected_by_name() {
+        for (sql, option) in [
+            ("CREATE TABLE t WITHOUT ROWID", "WITHOUT ROWID"),
+            ("CREATE TABLE t STRICT", "STRICT"),
+            ("CREATE TABLE t COMMENT 'x'", "COMMENT"),
+            ("CREATE TABLE t ENGINE=InnoDB", "ENGINE"),
+            ("CREATE TABLE t AUTO_INCREMENT=5", "AUTO_INCREMENT"),
+            ("CREATE TABLE t DEFAULT CHARSET=utf8", "DEFAULT CHARSET"),
+            ("CREATE TABLE t COLLATE=x", "COLLATE"),
+            ("CREATE TABLE t ON COMMIT DROP", "ON COMMIT"),
+            ("CREATE TABLE t ON CLUSTER c", "ON CLUSTER"),
+            ("CREATE TABLE t ORDER BY x", "ORDER BY"),
+            ("CREATE TABLE t WITH (a = 1)", "WITH (...)"),
+            ("CREATE TABLE t TBLPROPERTIES ('a' = 'b')", "TBLPROPERTIES"),
+            ("CREATE TRANSIENT TABLE t", "TRANSIENT"),
+        ] {
+            let err = parse_standard(sql, None).unwrap_err();
+            assert!(matches!(err, Error::Unsupported(_)), "{sql}: {err}");
+            assert!(err.to_string().contains(option), "{sql}: {err}");
+        }
+    }
+
+    #[test]
+    fn create_table_options_without_a_named_check_are_still_rejected() {
+        for sql in [
+            "CREATE TABLE t STORED AS PARQUET",
+            "CREATE TABLE t LOCATION 'x'",
+            "CREATE TABLE t ROW FORMAT DELIMITED",
+        ] {
+            let err = parse_standard(sql, None).unwrap_err();
+            assert!(matches!(err, Error::Unsupported(_)), "{sql}: {err}");
+            assert!(err.to_string().contains("table options"), "{sql}: {err}");
+        }
     }
 
     #[test]
