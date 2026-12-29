@@ -180,10 +180,10 @@ Implements `IntoIterator` for both owned and borrowed iteration.
 
 ### Error types
 
-`cairndb::Error` has two variants, one per layer:
+`cairndb::Error` has two variants, one per layer. The inner types are re-exported as `cairndb::CoreError` and `cairndb::ParseError`, so `Error::Core(CoreError::TableNotFound(_))` can be matched without depending on the inner crates:
 
-- `Error::Core(cairndb_core::Error)` — the storage engine: `Sqlite`, `Json` (including a non-object document or one nested more than 127 levels deep), `InvalidPath`, `InvalidTimestamp`, `TableNotFound`, `DocumentNotFound`, `InvalidTableName`, `CorruptedData`.
-- `Error::Parse(cairndb_parser::Error)` — `Database::sql` only: `Parse` for malformed SQL, `Unsupported` for SQL outside the implemented subset.
+- `Error::Core(CoreError)` — the storage engine: `Sqlite`, `Json` (including a non-object document or one nested more than 127 levels deep), `InvalidPath`, `InvalidTimestamp`, `TableNotFound`, `DocumentNotFound`, `InvalidTableName`, `CorruptedData`.
+- `Error::Parse(ParseError)` — `Database::sql` only: `Parse` for malformed SQL, `Unsupported` for SQL outside the implemented subset.
 
 ## Build and Test
 

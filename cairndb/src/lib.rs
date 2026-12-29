@@ -50,7 +50,7 @@ pub mod error;
 mod sql;
 
 pub use cairndb_core::{Document, QueryResult};
-pub use error::{Error, Result};
+pub use error::{CoreError, Error, ParseError, Result};
 
 use std::path::Path;
 
