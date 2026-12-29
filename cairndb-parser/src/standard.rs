@@ -9,14 +9,15 @@ pub(crate) fn parse_standard(sql: &str, temporal: Option<TemporalClause>) -> Res
     let dialect = SQLiteDialect {};
     let statements = Parser::parse_sql(&dialect, sql).map_err(|e| Error::Parse(e.to_string()))?;
 
-    if statements.len() != 1 {
-        return Err(Error::Parse(format!(
-            "expected exactly one statement, got {}",
-            statements.len()
-        )));
-    }
-
-    let stmt = statements.into_iter().next().unwrap();
+    let stmt = match <[ast::Statement; 1]>::try_from(statements) {
+        Ok([stmt]) => stmt,
+        Err(statements) => {
+            return Err(Error::Parse(format!(
+                "expected exactly one statement, got {}",
+                statements.len()
+            )));
+        }
+    };
     match stmt {
         ast::Statement::CreateTable(ct) => {
             if temporal.is_some() {
