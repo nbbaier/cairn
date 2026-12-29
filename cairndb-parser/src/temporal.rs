@@ -2,7 +2,8 @@ use crate::error::{Error, Result};
 use crate::ir::TemporalClause;
 
 /// Scans `sql` for a `FOR SYSTEM_TIME ...` clause (case-insensitive, outside
-/// single-quoted string literals and `--`/`/* */` comments), removes it, and
+/// string literals, double-quoted identifiers and `--`/`/* */` comments),
+/// removes it, and
 /// returns the remaining SQL plus the extracted clause. sqlparser-rs cannot
 /// parse this non-standard clause, so it must be stripped first (decision
 /// #18).
@@ -43,9 +44,9 @@ fn is_word_start(chars: &[char], i: usize) -> bool {
 
 /// Finds the first `FOR SYSTEM_TIME` keyword span (case-insensitive, word
 /// bounded, separated by any run of whitespace) outside single-quoted string
-/// literals and `--`/`/* */` comments. Returns the byte-equivalent char-index
-/// span `[start, end)` covering just the two keywords (not the clause body
-/// that follows).
+/// literals, double-quoted identifiers and `--`/`/* */` comments. Returns the
+/// char-index span `[start, end)` covering just the two keywords (not the
+/// clause body that follows).
 fn find_keyword(chars: &[char]) -> Option<(usize, usize)> {
     let n = chars.len();
     let mut i = 0;
@@ -69,6 +70,24 @@ fn find_keyword(chars: &[char]) -> Option<(usize, usize)> {
         if c == '\'' {
             in_string = true;
             i += 1;
+            continue;
+        }
+
+        // A double-quoted identifier is one token: its contents are a name,
+        // not SQL (`""` inside is an escaped quote).
+        if c == '"' {
+            i += 1;
+            while i < n {
+                if chars[i] == '"' {
+                    if i + 1 < n && chars[i + 1] == '"' {
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            i = (i + 1).min(n);
             continue;
         }
 
@@ -278,6 +297,27 @@ mod tests {
             strip_system_time("SELECT * FROM t WHERE _id = 'FOR SYSTEM_TIME ALL'").unwrap();
         assert_eq!(sql, "SELECT * FROM t WHERE _id = 'FOR SYSTEM_TIME ALL'");
         assert_eq!(clause, None);
+    }
+
+    #[test]
+    fn keyword_inside_quoted_identifier_is_ignored() {
+        for sql in [
+            r#"SELECT * FROM "FOR SYSTEM_TIME ALL""#,
+            r#"SELECT * FROM "a""b FOR SYSTEM_TIME ALL""#,
+            r#"SELECT * FROM "unterminated FOR SYSTEM_TIME ALL"#,
+        ] {
+            let (stripped, clause) = strip_system_time(sql).unwrap();
+            assert_eq!(stripped, sql);
+            assert_eq!(clause, None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn real_clause_found_after_quoted_identifier() {
+        let (sql, clause) =
+            strip_system_time(r#"SELECT * FROM "events" FOR SYSTEM_TIME ALL"#).unwrap();
+        assert_eq!(sql, r#"SELECT * FROM "events"  "#);
+        assert_eq!(clause, Some(TemporalClause::All));
     }
 
     #[test]
