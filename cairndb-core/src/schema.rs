@@ -47,7 +47,8 @@ pub(crate) fn validate_table_name(name: &str) -> Result<()> {
 /// - `_<name>_current` — latest version of each document
 /// - `_<name>_history` — append-only log of superseded versions
 ///
-/// All DDL uses `IF NOT EXISTS`, making this call idempotent.
+/// All DDL uses `IF NOT EXISTS`, making this call idempotent, and runs in a
+/// single transaction, making it all-or-nothing.
 ///
 /// If `name` is already in `cache`, the function returns immediately without
 /// executing any SQL (performance optimisation).
@@ -61,7 +62,11 @@ pub(crate) fn ensure_table(
         return Ok(());
     }
     let sql = build_table_sql(name);
-    conn.execute_batch(&sql)?;
+    if let Err(e) = conn.execute_batch(&sql) {
+        // A statement inside the batch failed, so its COMMIT never ran.
+        let _ = conn.execute_batch("ROLLBACK");
+        return Err(e.into());
+    }
     cache.insert(name.to_string());
     Ok(())
 }
@@ -86,8 +91,12 @@ pub(crate) fn init_system_tables(conn: &Connection) -> Result<()> {
 /// Generates the DDL SQL for a user table pair plus its triggers and index.
 fn build_table_sql(name: &str) -> String {
     // `name` has already been validated by `ensure_table`, so interpolation is safe.
+    //
+    // The batch runs as one transaction so a failure or crash part-way through
+    // cannot leave a current table without its history table and triggers.
     format!(
         r#"
+BEGIN;
 CREATE TABLE IF NOT EXISTS _{name}_current (
     _id       TEXT    PRIMARY KEY,
     _data     JSONB   NOT NULL,
@@ -132,6 +141,7 @@ BEGIN
 END;
 CREATE INDEX IF NOT EXISTS _{name}_history_idx
     ON _{name}_history (_id, _valid_from, _valid_to);
+COMMIT;
 "#
     )
 }
@@ -331,6 +341,34 @@ mod tests {
         assert!(!cache.contains("events"));
         ensure_table(&conn, &mut cache, "events").unwrap();
         assert!(cache.contains("events"));
+    }
+
+    // ------------------------------------------------------------------
+    // ensure_table is all-or-nothing
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn ensure_table_failure_leaves_no_partial_schema() {
+        let conn = open_conn();
+        let mut cache = HashSet::new();
+        // Occupy the index's name so the last DDL statement of the batch fails.
+        conn.execute_batch("CREATE TABLE _events_history_idx (x)")
+            .unwrap();
+
+        assert!(ensure_table(&conn, &mut cache, "events").is_err());
+
+        assert!(conn.is_autocommit(), "transaction must not be left open");
+        assert!(!cache.contains("events"));
+        let leftovers: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master \
+                 WHERE name IN ('_events_current', '_events_history', \
+                                '_events_before_update', '_events_before_delete')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(leftovers, 0, "partial schema left behind");
     }
 
     // ------------------------------------------------------------------
